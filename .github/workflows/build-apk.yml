@@ -1,0 +1,62 @@
+name: Build Peanuts Native APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Build Android APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y zsh cmake ninja-build curl
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 36 and NDK 28.2.13676358
+        run: |
+          sdkmanager "platforms;android-36" "ndk;28.2.13676358" "build-tools;35.0.0"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Build ondevice stage
+        run: zsh android/ondevice/build.sh "$RUNNER_TEMP/work"
+
+      - name: Build APK
+        run: |
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" > android/app/local.properties
+          cd android/app
+          ./gradlew -PnxApp=peanuts -PnxAppId=dev -PnxLabel="Peanuts Dev" -PnxPackStage="$RUNNER_TEMP/work/stage" apk
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: peanuts-native-dev-apk
+          path: android/app/out/*.apk
+          if-no-files-found: error
