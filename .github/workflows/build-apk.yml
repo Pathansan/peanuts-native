@@ -45,8 +45,11 @@ jobs:
           "$SDKMGR" "platforms;android-36" "ndk;28.2.13676358" "build-tools;35.0.0"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
 
+      - name: Install Python packages
+        run: python -m pip install -r .github/requirements/lint.txt
+
       - name: Build ondevice stage
-        run: zsh android/ondevice/build.sh "$RUNNER_TEMP/work"
+        run: zsh peanuts/scripts/ondevice-stage.sh "$RUNNER_TEMP/work"
 
       - name: Build APK
         run: |
