@@ -10,10 +10,13 @@
 #endif
 void pn_decode_bc_rows(int dec, const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h);
 
-static inline void pn_bc_fmt_fallback(int nf, VkFormat *vk_fmt, int *bpb, int *bw, int *bh, uint8_t *dec) {
+static inline void pn_bc_fmt_fallback(int nf, int astc_ok, VkFormat *vk_fmt, int *bpb, int *bw, int *bh, uint8_t *dec) {
     if (!pn_decode_bc_rows) return;
     if (nf == 0x4d || nf == 0x4e) {
-        *vk_fmt = VK_FORMAT_R8G8B8A8_UNORM; *bpb = 4; *bw = 1; *bh = 1; *dec = VKA_DEC_BC7;
+        const char *a = getenv("PN_PVRC_BC7_ASTC");
+        int use_astc = astc_ok && (!a || atoi(a) != 0);
+        if (use_astc) { *vk_fmt = VK_FORMAT_ASTC_4x4_UNORM_BLOCK; *bpb = 16; *bw = 4; *bh = 4; *dec = VKA_DEC_BC7_ASTC; }
+        else { *vk_fmt = VK_FORMAT_R8G8B8A8_UNORM; *bpb = 4; *bw = 1; *bh = 1; *dec = VKA_DEC_BC7; }
     } else if (nf == 0x4f || nf == 0x50) {
         const char *m = getenv("PN_PVRC_BC6H_MODE");
         if (m && !strcmp(m, "zero")) { *vk_fmt = VK_FORMAT_R16G16B16A16_SFLOAT; *bpb = 8; *bw = 1; *bh = 1; *dec = VKA_DEC_BC6H_ZERO; }
@@ -23,7 +26,7 @@ static inline void pn_bc_fmt_fallback(int nf, VkFormat *vk_fmt, int *bpb, int *b
     if (*dec) {
         static _Atomic int logged_dec;
         const char *m = getenv("PN_PVRC_BC6H_MODE");
-        if (!atomic_exchange(&logged_dec, 1)) VLOG("software BC6H/BC7 decode fallback active (GPU lacks native BPTC, BC6H mode=%s)", m ? m : "rgba16f");
+        if (!atomic_exchange(&logged_dec, 1)) VLOG("software BC6H/BC7 fallback active (BC7=%s, BC6H=%s)", (*dec == VKA_DEC_BC7_ASTC) ? "astc4x4" : "rgba8", m ? m : "rgba16f");
     }
 }
 

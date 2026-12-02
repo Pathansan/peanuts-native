@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
 
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y zsh cmake ninja-build curl
+        run: sudo apt-get update && sudo apt-get install -y zsh cmake ninja-build curl ccache
 
       - uses: actions/setup-java@v4
         with:
@@ -38,24 +38,62 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      - name: Cache Android SDK & NDK
+        id: cache-android-sdk
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+            ${{ env.ANDROID_HOME }}/platforms/android-36
+            ${{ env.ANDROID_HOME }}/build-tools/35.0.0
+          key: android-sdk36-ndk28.2.13676358-bt35
+
       - name: Install Android SDK 36 and NDK 28.2.13676358
         run: |
-          SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDKMGR" --licenses > /dev/null || true
-          "$SDKMGR" "platforms;android-36" "ndk;28.2.13676358" "build-tools;35.0.0"
+          if [ ! -d "$ANDROID_HOME/ndk/28.2.13676358" ] || [ ! -d "$ANDROID_HOME/platforms/android-36" ] || [ ! -d "$ANDROID_HOME/build-tools/35.0.0" ]; then
+            SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+            yes | "$SDKMGR" --licenses > /dev/null || true
+            "$SDKMGR" "platforms;android-36" "ndk;28.2.13676358" "build-tools;35.0.0"
+          fi
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Cache Gradle & ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.ccache
+          key: gradle-ccache-${{ runner.os }}-${{ hashFiles('android/app/build.gradle*', 'android/app/gradle/**', 'CMakeLists.txt') }}
+          restore-keys: |
+            gradle-ccache-${{ runner.os }}-
+
+      - name: Cache ondevice stage
+        id: cache-ondevice
+        uses: actions/cache@v4
+        with:
+          path: ~/.ondevice-stage
+          key: ondevice-stage-${{ hashFiles('peanuts/scripts/ondevice-stage.sh', 'android/ondevice/**', 'dm/peanuts/pack_worker/**', 'dm/gfx/tools/dmsh_xlate_android/**', 'dm/third_party/zstd-zbic/**') }}
 
       - name: Install Python packages
         run: python -m pip install -r .github/requirements/lint.txt
 
       - name: Build ondevice stage
-        run: zsh peanuts/scripts/ondevice-stage.sh "$RUNNER_TEMP/work"
+        if: steps.cache-ondevice.outputs.cache-hit != 'true'
+        run: |
+          rm -rf ~/.ondevice-work && mkdir -p ~/.ondevice-work
+          zsh peanuts/scripts/ondevice-stage.sh ~/.ondevice-work
+          rm -rf ~/.ondevice-stage && mv ~/.ondevice-work/stage ~/.ondevice-stage && rm -rf ~/.ondevice-work
 
       - name: Build APK
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+          CCACHE_DIR: ~/.ccache
         run: |
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" > android/app/local.properties
           cd android/app
-          ./gradlew -PnxApp=peanuts -PnxAppId=dev -PnxLabel="Peanuts Dev" -PnxPackStage="$RUNNER_TEMP/work/stage" apk
+          ./gradlew -PnxApp=peanuts -PnxAppId=dev -PnxLabel="Peanuts Dev" -PnxPackStage="$HOME/.ondevice-stage" apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4

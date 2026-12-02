@@ -23,12 +23,147 @@ static uint8_t half_to_u8(uint16_t h) {
     return (uint8_t)(f * 255.0f + 0.5f);
 }
 
+static inline uint8_t clamp_u8(int v) { return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v)); }
+
+static inline uint8_t rev8(uint8_t b) {
+    b = (uint8_t)(((b & 0xF0u) >> 4) | ((b & 0x0Fu) << 4));
+    b = (uint8_t)(((b & 0xCCu) >> 2) | ((b & 0x33u) << 2));
+    return (uint8_t)(((b & 0xAAu) >> 1) | ((b & 0x55u) << 1));
+}
+
+static void put_bits_le(uint8_t *blk, int bit_pos, uint64_t val, int nbits) {
+    for (int i = 0; i < nbits; i++) {
+        if ((val >> i) & 1ull) blk[(bit_pos + i) >> 3] |= (uint8_t)(1u << ((bit_pos + i) & 7));
+    }
+}
+
+static void encode_astc4x4_rgba8(const uint8_t rgba[16 * 4], uint8_t out[16]) {
+    std::memset(out, 0, 16);
+    bool solid = true, opaque = (rgba[3] == 255);
+    for (int i = 1; i < 16; i++) {
+        if (rgba[i * 4 + 3] != 255) opaque = false;
+        if (std::memcmp(&rgba[i * 4], &rgba[0], 4) != 0) solid = false;
+    }
+    if (solid) {
+        // Void-Extent LDR: modeBits 0x5FC + bit11=1 -> 0xDFC, 4x 13-bit 0x1FFF, then RGBA16.
+        put_bits_le(out, 0, 0xDFCull, 12);
+        for (int i = 0; i < 4; i++) put_bits_le(out, 12 + i * 13, 0x1FFFull, 13);
+        for (int c = 0; c < 4; c++) {
+            uint16_t v = (uint16_t)rgba[c] * 257u;
+            out[8 + c * 2] = (uint8_t)(v & 0xFFu);
+            out[9 + c * 2] = (uint8_t)(v >> 8);
+        }
+        return;
+    }
+
+    const int nch = opaque ? 3 : 4;
+    int mn[4] = {255, 255, 255, 255}, mx[4] = {0, 0, 0, 0};
+    for (int i = 0; i < 16; i++) {
+        for (int c = 0; c < nch; c++) {
+            int v = rgba[i * 4 + c];
+            if (v < mn[c]) mn[c] = v;
+            if (v > mx[c]) mx[c] = v;
+        }
+    }
+    int dir[4] = {mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2], opaque ? 0 : (mx[3] - mn[3])};
+    // Flip negative components relative to dominant channel to align diagonal with cluster.
+    int dom = 0;
+    for (int c = 1; c < nch; c++) if (dir[c] > dir[dom]) dom = c;
+    int mean[4] = {0, 0, 0, 0};
+    for (int i = 0; i < 16; i++) for (int c = 0; c < nch; c++) mean[c] += rgba[i * 4 + c];
+    for (int c = 0; c < nch; c++) mean[c] = (mean[c] + 8) >> 4;
+    int cov[4] = {0, 0, 0, 0};
+    for (int i = 0; i < 16; i++) {
+        int dm = rgba[i * 4 + dom] - mean[dom];
+        for (int c = 0; c < nch; c++) cov[c] += (rgba[i * 4 + c] - mean[c]) * dm;
+    }
+    for (int c = 0; c < nch; c++) if (cov[c] < 0) dir[c] = -dir[c];
+
+    int pmin = 0x7FFFFFFF, pmax = -0x7FFFFFFF, imin = 0, imax = 0;
+    int proj[16];
+    for (int i = 0; i < 16; i++) {
+        int p = 0;
+        for (int c = 0; c < nch; c++) p += rgba[i * 4 + c] * dir[c];
+        proj[i] = p;
+        if (p < pmin) { pmin = p; imin = i; }
+        if (p > pmax) { pmax = p; imax = i; }
+    }
+
+    int e0[4], e1[4];
+    for (int c = 0; c < nch; c++) { e0[c] = rgba[imin * 4 + c]; e1[c] = rgba[imax * 4 + c]; }
+
+    static const int w3_tbl[8] = {0, 9, 18, 27, 37, 46, 55, 64};
+    static const int w2_tbl[4] = {0, 21, 43, 64};
+    const int *wtbl = opaque ? w3_tbl : w2_tbl;
+    const int wmax = opaque ? 7 : 3;
+
+    uint8_t widx[16];
+    for (int pass = 0; pass < 2; pass++) {
+        int d2 = 0, ed[4];
+        for (int c = 0; c < nch; c++) { ed[c] = e1[c] - e0[c]; d2 += ed[c] * ed[c]; }
+        for (int i = 0; i < 16; i++) {
+            int num = 0;
+            for (int c = 0; c < nch; c++) num += (rgba[i * 4 + c] - e0[c]) * ed[c];
+            int q = d2 > 0 ? (num * wmax + (d2 >> 1)) / d2 : 0;
+            widx[i] = (uint8_t)(q < 0 ? 0 : (q > wmax ? wmax : q));
+        }
+        if (pass == 0) {
+            // Least-squares endpoint refinement.
+            double a00 = 0, a01 = 0, a11 = 0, b0[4] = {}, b1[4] = {};
+            for (int i = 0; i < 16; i++) {
+                double w = wtbl[widx[i]] / 64.0, iw = 1.0 - w;
+                a00 += iw * iw; a01 += iw * w; a11 += w * w;
+                for (int c = 0; c < nch; c++) {
+                    double v = rgba[i * 4 + c];
+                    b0[c] += iw * v; b1[c] += w * v;
+                }
+            }
+            double det = a00 * a11 - a01 * a01;
+            if (det > 1e-4) {
+                double inv = 1.0 / det;
+                for (int c = 0; c < nch; c++) {
+                    e0[c] = clamp_u8((int)((a11 * b0[c] - a01 * b1[c]) * inv + 0.5));
+                    e1[c] = clamp_u8((int)((a00 * b1[c] - a01 * b0[c]) * inv + 0.5));
+                }
+            }
+        }
+    }
+
+    // Header: 11-bit mode (0x53 opaque 3-bit, 0x42 alpha 2-bit), 2-bit parts=0, 4-bit CEM (8 or 12).
+    put_bits_le(out, 0, opaque ? 0x53ull : 0x42ull, 11);
+    put_bits_le(out, 11, 0ull, 2);
+    put_bits_le(out, 13, opaque ? 8ull : 12ull, 4);
+    for (int c = 0; c < nch; c++) {
+        put_bits_le(out, 17 + c * 16, (uint64_t)e0[c], 8);
+        put_bits_le(out, 25 + c * 16, (uint64_t)e1[c], 8);
+    }
+
+    // Pack weights LSB-first, then bit-reverse into top bytes [15..10/12] of ASTC block.
+    const int wbits = opaque ? 3 : 2;
+    uint64_t wpacked = 0;
+    for (int i = 0; i < 16; i++) wpacked |= ((uint64_t)widx[i]) << (i * wbits);
+    const int nbytes = opaque ? 6 : 4;
+    for (int b = 0; b < nbytes; b++) out[15 - b] = rev8((uint8_t)((wpacked >> (b * 8)) & 0xFFu));
+}
+
 extern "C" void pn_decode_bc_rows(int dec, const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h) {
     if (!dst || !w || !h) return;
     if (dec == 6) { std::memset(dst, 0, (size_t)w * h * 8u); return; }
     if (!src) return;
     const uint32_t bx_n = (w + 3u) / 4u;
     const uint32_t by_n = (h + 3u) / 4u;
+    if (dec == 7) {
+        for (uint32_t by = 0; by < by_n; by++) {
+            for (uint32_t bx = 0; bx < bx_n; bx++) {
+                const uint8_t *blk = src + ((size_t)by * bx_n + bx) * 16u;
+                uint8_t *out = dst + ((size_t)by * bx_n + bx) * 16u;
+                uint8_t rgba[16 * 4];
+                bcn::DecodeBc7(blk, rgba, 0, 0, 4, 4);
+                encode_astc4x4_rgba8(rgba, out);
+            }
+        }
+        return;
+    }
     const size_t out_bpp = (dec == 1 || dec == 4 || dec == 5) ? 4u : 8u;
     const size_t pitch = (size_t)w * out_bpp;
     for (uint32_t by = 0; by < by_n; by++) {
