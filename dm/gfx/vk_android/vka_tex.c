@@ -138,10 +138,15 @@ static int fmt_of_slow(int nf, vka_fmt *o) {
     if (e.vk == VK_FORMAT_X8_D24_UNORM_PACK32 && !(feats(e.vk) & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) e.vk = VK_FORMAT_D32_SFLOAT;
     if (e.vk != VK_FORMAT_UNDEFINED && bpb && !(feats(e.vk) & (VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) && pn_decode_bc_rows) {
         if (nf == 0x4d || nf == 0x4e) { e.vk = VK_FORMAT_R8G8B8A8_UNORM; bpb = 4; bw = 1; bh = 1; dec = VKA_DEC_BC7; }
-        else if (nf == 0x4f || nf == 0x50) { e.vk = VK_FORMAT_R16G16B16A16_SFLOAT; bpb = 8; bw = 1; bh = 1; dec = (nf == 0x4f) ? VKA_DEC_BC6H_S : VKA_DEC_BC6H_U; }
+        else if (nf == 0x4f || nf == 0x50) {
+            const char *m = getenv("PN_PVRC_BC6H_MODE");
+            if (m && !strcmp(m, "zero")) { e.vk = VK_FORMAT_R16G16B16A16_SFLOAT; bpb = 8; bw = 1; bh = 1; dec = VKA_DEC_BC6H_ZERO; }
+            else if (m && !strcmp(m, "rgba8")) { e.vk = VK_FORMAT_R8G8B8A8_UNORM; bpb = 4; bw = 1; bh = 1; dec = (nf == 0x4f) ? VKA_DEC_BC6H_S_RGBA8 : VKA_DEC_BC6H_U_RGBA8; }
+            else { e.vk = VK_FORMAT_R16G16B16A16_SFLOAT; bpb = 8; bw = 1; bh = 1; dec = (nf == 0x4f) ? VKA_DEC_BC6H_S : VKA_DEC_BC6H_U; }
+        }
         if (dec) {
             static _Atomic int logged_dec;
-            if (!atomic_exchange(&logged_dec, 1)) VLOG("software BC6H/BC7 decode fallback active (GPU lacks native BPTC)");
+            if (!atomic_exchange(&logged_dec, 1)) VLOG("software BC6H/BC7 decode fallback active (GPU lacks native BPTC, BC6H mode=%s)", getenv("PN_PVRC_BC6H_MODE") ? getenv("PN_PVRC_BC6H_MODE") : "rgba16f");
         }
     }
     if (e.vk == VK_FORMAT_UNDEFINED || !bpb || !(feats(e.vk) & (VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))) {
