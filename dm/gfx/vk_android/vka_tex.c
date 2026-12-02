@@ -39,7 +39,9 @@ __attribute__((weak)) uint64_t dm_codec_video_gen(const void *mem) { (void)mem; 
 __attribute__((weak)) uint64_t dm_codec_video_epoch(void) { return 1; }    // (no codec: no video pool, ever)
 __attribute__((weak)) uint64_t dm_codec_video_writes(void) { return 0; }
 __attribute__((weak)) int dm_movie_playing(void) { return 0; }
+#ifndef __ANDROID__
 #pragma weak pn_decode_bc_rows
+#endif
 void pn_decode_bc_rows(int dec, const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h);
 uint64_t vka_frame(void);
 
