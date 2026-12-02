@@ -1970,7 +1970,7 @@ static int push_same(VkPipelineBindPoint bp, VkPipelineLayout layout) {
     int c = bp == VK_PIPELINE_BIND_POINT_COMPUTE;
     size_t need = 2 + (size_t)g_w.n * 4;
     int dedup = VKA_ENV("DM_VK_PUSH_DEDUP", 1);
-    int delta = VKA_ENV("DM_VK_PUSH_DELTA", V.driver_id == VK_DRIVER_ID_MESA_TURNIP || V.driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY);
+    int delta = VKA_ENV("DM_VK_PUSH_DELTA", V.driver_id == VK_DRIVER_ID_MESA_TURNIP || V.driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY || V.driver_id == VK_DRIVER_ID_IMAGINATION_PROPRIETARY);
     // Single-pass fast path when layout and descriptor count match the previous push: compare and update g_pd[c].w in place.
     if (g_pd[c].n == need && g_pd[c].w[0] == (uint64_t)layout && g_pd[c].w[1] == g_w.n) {
         int same_meta = 1;

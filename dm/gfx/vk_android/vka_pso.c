@@ -1755,7 +1755,7 @@ static void *cw_main(void *a) {
     return NULL;
 }
 static void cw_start(void) {
-    if (!VKA_ENV("DM_VK_CS_WARM", V.driver_id == VK_DRIVER_ID_MESA_TURNIP)) return;   // PEANUTS: Turnip only by default (above)
+    if (!VKA_ENV("DM_VK_CS_WARM", V.driver_id == VK_DRIVER_ID_MESA_TURNIP || V.driver_id == VK_DRIVER_ID_IMAGINATION_PROPRIETARY)) return;   // PEANUTS: Turnip & PowerVR by default (above)
     pthread_t th; if (!pthread_create(&th, NULL, cw_main, NULL)) pthread_detach(th);
 }
 // PEANUTS end
