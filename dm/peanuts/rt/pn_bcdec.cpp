@@ -39,6 +39,15 @@ extern "C" void pn_decode_bc_rows(int dec, const uint8_t *src, uint8_t *dst, uin
             uint8_t *out = dst + (size_t)py * pitch + (size_t)px * out_bpp;
             if (dec == 1) {
                 bcn::DecodeBc7(blk, out, px, py, w, h);
+                // bc_decoder's BC7::Color::RGB stores {b, g, r, a} (BGRA), whereas vka_tex uses RGBA8.
+                for (uint32_t y = 0; y < 4u && py + y < h; y++) {
+                    for (uint32_t x = 0; x < 4u && px + x < w; x++) {
+                        uint8_t *p = out + (size_t)y * pitch + (size_t)x * 4u;
+                        uint8_t tmp = p[0];
+                        p[0] = p[2];
+                        p[2] = tmp;
+                    }
+                }
             } else if (dec == 2 || dec == 3) {
                 bcn::DecodeBc6(blk, out, px, py, w, h, dec == 2);
             } else if (dec == 4 || dec == 5) {
