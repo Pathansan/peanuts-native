@@ -1,0 +1,37 @@
+// PEANUTS: software BC6H/BC7 decode helpers for GPUs without native BPTC (e.g. PowerVR).
+// Kept out of vka_tex.c so upstream merges into vka_tex.c only touch one-line hooks.
+#pragma once
+#include <stdlib.h>
+#include <string.h>
+#include <stdatomic.h>
+
+#ifndef __ANDROID__
+#pragma weak pn_decode_bc_rows
+#endif
+void pn_decode_bc_rows(int dec, const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h);
+
+static inline void pn_bc_fmt_fallback(int nf, VkFormat *vk_fmt, int *bpb, int *bw, int *bh, uint8_t *dec) {
+    if (!pn_decode_bc_rows) return;
+    if (nf == 0x4d || nf == 0x4e) {
+        *vk_fmt = VK_FORMAT_R8G8B8A8_UNORM; *bpb = 4; *bw = 1; *bh = 1; *dec = VKA_DEC_BC7;
+    } else if (nf == 0x4f || nf == 0x50) {
+        const char *m = getenv("PN_PVRC_BC6H_MODE");
+        if (m && !strcmp(m, "zero")) { *vk_fmt = VK_FORMAT_R16G16B16A16_SFLOAT; *bpb = 8; *bw = 1; *bh = 1; *dec = VKA_DEC_BC6H_ZERO; }
+        else if (m && !strcmp(m, "rgba8")) { *vk_fmt = VK_FORMAT_R8G8B8A8_UNORM; *bpb = 4; *bw = 1; *bh = 1; *dec = (nf == 0x4f) ? VKA_DEC_BC6H_S_RGBA8 : VKA_DEC_BC6H_U_RGBA8; }
+        else { *vk_fmt = VK_FORMAT_R16G16B16A16_SFLOAT; *bpb = 8; *bw = 1; *bh = 1; *dec = (nf == 0x4f) ? VKA_DEC_BC6H_S : VKA_DEC_BC6H_U; }
+    }
+    if (*dec) {
+        static _Atomic int logged_dec;
+        const char *m = getenv("PN_PVRC_BC6H_MODE");
+        if (!atomic_exchange(&logged_dec, 1)) VLOG("software BC6H/BC7 decode fallback active (GPU lacks native BPTC, BC6H mode=%s)", m ? m : "rgba16f");
+    }
+}
+
+static inline uint8_t *pn_bc_ensure(uint8_t **buf, uint64_t *cap, size_t need) {
+    if (need > *cap) { free(*buf); *cap = need; *buf = malloc(need); if (!*buf) *cap = 0; }
+    return *buf;
+}
+
+static inline void pn_bc_decode_slices(uint8_t dec, const uint8_t *src, uint8_t *dst, size_t gslice, size_t hslice, uint32_t w, uint32_t h, uint32_t z) {
+    for (uint32_t i = 0; i < z; i++) pn_decode_bc_rows(dec, src + (size_t)i * gslice, dst + (size_t)i * hslice, w, h);
+}
