@@ -97,6 +97,7 @@ add_library(peanuts_rt STATIC
   peanuts_rt.cpp
   peanuts_helper.cpp
   peanuts_patches.cpp
+  pn_bcdec.cpp
 )
 target_compile_features(peanuts_rt PUBLIC cxx_std_20)
 target_include_directories(peanuts_rt
