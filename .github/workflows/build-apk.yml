@@ -57,14 +57,19 @@ jobs:
           fi
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
 
-      - name: Cache Gradle, ccache & debug keystore
+      - name: Cache debug keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android
+          key: android-debug-keystore-v1
+
+      - name: Cache Gradle & ccache
         uses: actions/cache@v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
             ~/.ccache
-            ~/.android
           key: gradle-ccache-${{ runner.os }}-${{ hashFiles('android/app/build.gradle*', 'android/app/gradle/**', 'CMakeLists.txt') }}
           restore-keys: |
             gradle-ccache-${{ runner.os }}-
