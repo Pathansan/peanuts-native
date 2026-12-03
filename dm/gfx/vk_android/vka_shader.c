@@ -896,6 +896,15 @@ vka_shader *vka_shader_make(const vka_shlib *L, uint64_t key) {
                                if (k == 1 || !(k & (k - 1))) VLOG("shader images in their declared format: %llu shaders declare one (this one %016llx, %d image%s; DM_VK_IMG_DECL=0 off)",
                                                                   (unsigned long long)k, (unsigned long long)key, nd, nd == 1 ? "" : "s"); } }
         }
+        if (m && !why && e->stage == DMSH_VK_STAGE_FS && getenv("PN_PVRC_DUMP_FS") && atoi(getenv("PN_PVRC_DUMP_FS")) != 0) {
+            size_t nb = 0; char e3[96]; uint32_t *w = vka_shlib_spirv(L, m, &nb, e3, sizeof e3);
+            if (w) {
+                const char *td = getenv("DM_TEMP"); char fn[512];
+                snprintf(fn, sizeof fn, "%s/fs_%016llx.spv", td ? td : "/data/local/tmp", (unsigned long long)key);
+                FILE *fo = fopen(fn, "wb"); if (fo) { fwrite(w, 1, nb, fo); fclose(fo); }
+                free(w);
+            }
+        }
         if (!why && e->stage == DMSH_VK_STAGE_GS && VKA_ENV("DM_VK_GS_CLAIM", 1)) {   // memory writes: made once per primitive (vka_spv_gs_claim)
             char e2[256] = ""; s->gs_fx = gs_words(s, NULL, NULL, e2, sizeof e2);
             if (s->gs_fx < 0) VRED("geometry shader %016llx: memory writes not put under a claim (%s): drawn as it is, its writes repeated by the device's runs of each primitive", (unsigned long long)key, e2);
