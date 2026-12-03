@@ -12,7 +12,7 @@ import advanced_switches as A
 
 VKA = REPO / 'dm/gfx/vk_android'
 DRIVER = re.compile(r'\b(driver_id|qcom_old|driverID)\b')
-DRIVER_WORDS = {'VKA_DRV_QCOM': "Qualcomm", 'VKA_DRV_TURNIP': 'Turnip'}
+DRIVER_WORDS = {'VKA_DRV_PVR': 'PowerVR', 'VKA_DRV_QCOM': "Qualcomm", 'VKA_DRV_TURNIP': 'Turnip'}
 
 
 def env_calls(text):
@@ -32,7 +32,7 @@ def rules():
     out = {}
     for m in re.finditer(r'VKA_AUTO_ADD\((.*?),\s*"(DM_VK_[A-Z0-9_]+)"', body):
         cond = m.group(1)
-        word = 'Turnip' if re.search(r'\bt\b', cond) else "Qualcomm" if re.search(r'\bq\b|qcom_old', cond) else None
+        word = 'Turnip' if re.search(r'\bt\b', cond) else "Qualcomm" if re.search(r'\bq\b|qcom_old', cond) else 'PowerVR' if re.search(r'\bp\b', cond) else None
         out[m.group(2)] = word
     return out
 
