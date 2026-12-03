@@ -10,6 +10,10 @@
 #endif
 void pn_decode_bc_rows(int dec, const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h);
 
+static inline int pn_bc_gbpb(uint8_t dec, int bpb) {
+    return !dec ? bpb : (dec == VKA_DEC_BC1 || dec == VKA_DEC_BC4_U || dec == VKA_DEC_BC4_S) ? 8 : 16;
+}
+
 static inline void pn_bc_fmt_fallback(int nf, int astc_ok, VkFormat *vk_fmt, int *bpb, int *bw, int *bh, uint8_t *dec) {
     if (!pn_decode_bc_rows) return;
     if (nf == 0x4d || nf == 0x4e) {
@@ -22,6 +26,14 @@ static inline void pn_bc_fmt_fallback(int nf, int astc_ok, VkFormat *vk_fmt, int
         if (m && !strcmp(m, "zero")) { *vk_fmt = VK_FORMAT_R16G16B16A16_SFLOAT; *bpb = 8; *bw = 1; *bh = 1; *dec = VKA_DEC_BC6H_ZERO; }
         else if (m && !strcmp(m, "rgba8")) { *vk_fmt = VK_FORMAT_R8G8B8A8_UNORM; *bpb = 4; *bw = 1; *bh = 1; *dec = (nf == 0x4f) ? VKA_DEC_BC6H_S_RGBA8 : VKA_DEC_BC6H_U_RGBA8; }
         else { *vk_fmt = VK_FORMAT_R16G16B16A16_SFLOAT; *bpb = 8; *bw = 1; *bh = 1; *dec = (nf == 0x4f) ? VKA_DEC_BC6H_S : VKA_DEC_BC6H_U; }
+    } else if (getenv("PN_PVRC_SW_BC") && atoi(getenv("PN_PVRC_SW_BC")) != 0) {
+        if (nf == 0x41 || nf == 0x42 || nf == 0x45 || nf == 0x46) { *vk_fmt = VK_FORMAT_R8G8B8A8_UNORM; *bpb = 4; *bw = 1; *bh = 1; *dec = VKA_DEC_BC1; }
+        else if (nf == 0x43 || nf == 0x47) { *vk_fmt = VK_FORMAT_R8G8B8A8_UNORM; *bpb = 4; *bw = 1; *bh = 1; *dec = VKA_DEC_BC2; }
+        else if (nf == 0x44 || nf == 0x48) { *vk_fmt = VK_FORMAT_R8G8B8A8_UNORM; *bpb = 4; *bw = 1; *bh = 1; *dec = VKA_DEC_BC3; }
+        else if (nf == 0x49) { *vk_fmt = VK_FORMAT_R8_UNORM; *bpb = 1; *bw = 1; *bh = 1; *dec = VKA_DEC_BC4_U; }
+        else if (nf == 0x4a) { *vk_fmt = VK_FORMAT_R8_SNORM; *bpb = 1; *bw = 1; *bh = 1; *dec = VKA_DEC_BC4_S; }
+        else if (nf == 0x4b) { *vk_fmt = VK_FORMAT_R8G8_UNORM; *bpb = 2; *bw = 1; *bh = 1; *dec = VKA_DEC_BC5_U; }
+        else if (nf == 0x4c) { *vk_fmt = VK_FORMAT_R8G8_SNORM; *bpb = 2; *bw = 1; *bh = 1; *dec = VKA_DEC_BC5_S; }
     }
     if (*dec) {
         static _Atomic int logged_dec;

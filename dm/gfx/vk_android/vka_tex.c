@@ -133,7 +133,7 @@ static int fmt_of_slow(int nf, vka_fmt *o) {
     fmt_ent e = fmt_ent_of(nf); int bw, bh, bpb = nvn_fmt_bpb(nf, &bw, &bh); uint8_t dec = VKA_DEC_NONE;
     if (e.vk == VK_FORMAT_D24_UNORM_S8_UINT && !(feats(e.vk) & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) e.vk = VK_FORMAT_D32_SFLOAT_S8_UINT;
     if (e.vk == VK_FORMAT_X8_D24_UNORM_PACK32 && !(feats(e.vk) & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)) e.vk = VK_FORMAT_D32_SFLOAT;
-    if (e.vk != VK_FORMAT_UNDEFINED && bpb && !(feats(e.vk) & (VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)))
+    if (e.vk != VK_FORMAT_UNDEFINED && bpb && (!(feats(e.vk) & (VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) || (nf >= 0x41 && nf <= 0x4c && getenv("PN_PVRC_SW_BC"))))
         pn_bc_fmt_fallback(nf, (feats(VK_FORMAT_ASTC_4x4_UNORM_BLOCK) & (VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) == (VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT), &e.vk, &bpb, &bw, &bh, &dec);   // PEANUTS: software BC6H/BC7 fallback
     if (e.vk == VK_FORMAT_UNDEFINED || !bpb || !(feats(e.vk) & (VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))) {
         static uint64_t logged[4]; unsigned b = (unsigned)nf & 255;
@@ -1442,7 +1442,7 @@ static void upload_sparse_parts(vka_img *im, VkCommandBuffer cb, uint64_t gen, u
     const nvn_texdesc *d = &im->d; const vka_fmt *f = &im->f; uint64_t mem = (uint64_t)(uintptr_t)im->mem;
     uint8_t *part = NULL, *bst = NULL, *gtmp = NULL; uint64_t cap = 0, gtmp_cap = 0, up = 0, mapped = 0, zeroed = 0; unsigned nsub = 0, nzero = 0; uint32_t bst_cap = 0;
     int is3d = d->target == NVN_TEXTURE_TARGET_3D;
-    uint32_t gbw = f->dec ? 4 : f->bw, gbh = f->dec ? 4 : f->bh, gbpb = f->dec ? 16 : f->bpb;
+    uint32_t gbw = f->dec ? 4 : f->bw, gbh = f->dec ? 4 : f->bh, gbpb = pn_bc_gbpb(f->dec, f->bpb);
     for (uint32_t i = 0; i < im->levels && cb; i++) {
         uint32_t lv = i + im->base, w = im->w >> i ? im->w >> i : 1, h = im->h >> i ? im->h >> i : 1;
         uint32_t bx = (w + gbw - 1) / gbw, by = (h + gbh - 1) / gbh;
@@ -2724,7 +2724,7 @@ static void upload_(vka_img *im, const tex_t *t, VkCommandBuffer cb, uint64_t *n
     uint8_t *part = NULL; uint64_t part_cap = 0; const uint8_t *src = t->mem;
     for (uint32_t lv = 0; lv < (linear ? 1 : im->levels); lv++) {
         uint32_t w = im->w >> lv ? im->w >> lv : 1, h = im->h >> lv ? im->h >> lv : 1, z = is3d ? (im->depth >> lv ? im->depth >> lv : 1) : 1;
-        uint32_t gbw = f->dec ? 4 : f->bw, gbh = f->dec ? 4 : f->bh, gbpb = f->dec ? 16 : f->bpb;
+        uint32_t gbw = f->dec ? 4 : f->bw, gbh = f->dec ? 4 : f->bh, gbpb = pn_bc_gbpb(f->dec, f->bpb);
         uint32_t bx = (w + gbw - 1) / gbw, by = (h + gbh - 1) / gbh;
         int px_out = f->dec && f->bw == 1;
         size_t gpitch = (size_t)bx * gbpb, gpiece = gpitch * by * z;

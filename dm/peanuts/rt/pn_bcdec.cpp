@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <thread>
 #include "bc_decoder.h"
 
 static uint8_t half_to_u8(uint16_t h) {
@@ -108,22 +109,22 @@ static void encode_astc4x4_rgba8(const uint8_t rgba[16 * 4], uint8_t out[16]) {
             widx[i] = (uint8_t)(q < 0 ? 0 : (q > wmax ? wmax : q));
         }
         if (pass == 0) {
-            // Least-squares endpoint refinement.
-            double a00 = 0, a01 = 0, a11 = 0, b0[4] = {}, b1[4] = {};
+            // Least-squares endpoint refinement (float math for speed).
+            float a00 = 0, a01 = 0, a11 = 0, b0[4] = {}, b1[4] = {};
             for (int i = 0; i < 16; i++) {
-                double w = wtbl[widx[i]] / 64.0, iw = 1.0 - w;
+                float w = wtbl[widx[i]] * (1.0f / 64.0f), iw = 1.0f - w;
                 a00 += iw * iw; a01 += iw * w; a11 += w * w;
                 for (int c = 0; c < nch; c++) {
-                    double v = rgba[i * 4 + c];
+                    float v = (float)rgba[i * 4 + c];
                     b0[c] += iw * v; b1[c] += w * v;
                 }
             }
-            double det = a00 * a11 - a01 * a01;
-            if (det > 1e-4) {
-                double inv = 1.0 / det;
+            float det = a00 * a11 - a01 * a01;
+            if (det > 1e-4f) {
+                float inv = 1.0f / det;
                 for (int c = 0; c < nch; c++) {
-                    e0[c] = clamp_u8((int)((a11 * b0[c] - a01 * b1[c]) * inv + 0.5));
-                    e1[c] = clamp_u8((int)((a00 * b1[c] - a01 * b0[c]) * inv + 0.5));
+                    e0[c] = clamp_u8((int)((a11 * b0[c] - a01 * b1[c]) * inv + 0.5f));
+                    e1[c] = clamp_u8((int)((a00 * b1[c] - a01 * b0[c]) * inv + 0.5f));
                 }
             }
         }
@@ -153,27 +154,52 @@ extern "C" void pn_decode_bc_rows(int dec, const uint8_t *src, uint8_t *dst, uin
     const uint32_t bx_n = (w + 3u) / 4u;
     const uint32_t by_n = (h + 3u) / 4u;
     if (dec == 7) {
-        for (uint32_t by = 0; by < by_n; by++) {
-            for (uint32_t bx = 0; bx < bx_n; bx++) {
-                const uint8_t *blk = src + ((size_t)by * bx_n + bx) * 16u;
-                uint8_t *out = dst + ((size_t)by * bx_n + bx) * 16u;
-                uint8_t rgba[16 * 4];
-                bcn::DecodeBc7(blk, rgba, 0, 0, 4, 4);
-                encode_astc4x4_rgba8(rgba, out);
+        auto run_rows = [&](uint32_t y0, uint32_t y1) {
+            for (uint32_t by = y0; by < y1; by++) {
+                for (uint32_t bx = 0; bx < bx_n; bx++) {
+                    const uint8_t *blk = src + ((size_t)by * bx_n + bx) * 16u;
+                    uint8_t *out = dst + ((size_t)by * bx_n + bx) * 16u;
+                    uint8_t rgba[16 * 4];
+                    bcn::DecodeBc7(blk, rgba, 0, 0, 4, 4);
+                    encode_astc4x4_rgba8(rgba, out);
+                }
             }
+        };
+        if (by_n >= 16u && (size_t)bx_n * by_n >= 512u) {
+            constexpr uint32_t nt = 4u;
+            std::thread ts[nt - 1u];
+            for (uint32_t t = 0; t < nt - 1u; t++) {
+                uint32_t y0 = (by_n * t) / nt, y1 = (by_n * (t + 1u)) / nt;
+                ts[t] = std::thread(run_rows, y0, y1);
+            }
+            run_rows((by_n * (nt - 1u)) / nt, by_n);
+            for (uint32_t t = 0; t < nt - 1u; t++) ts[t].join();
+        } else {
+            run_rows(0u, by_n);
         }
         return;
     }
-    const size_t out_bpp = (dec == 1 || dec == 4 || dec == 5) ? 4u : 8u;
+    const size_t gbpb = (dec == 8 || dec == 11 || dec == 12) ? 8u : 16u;
+    const size_t out_bpp = (dec == 11 || dec == 12) ? 1u : (dec == 13 || dec == 14) ? 2u : (dec == 2 || dec == 3) ? 8u : 4u;
     const size_t pitch = (size_t)w * out_bpp;
     for (uint32_t by = 0; by < by_n; by++) {
         const uint32_t py = by * 4u;
         for (uint32_t bx = 0; bx < bx_n; bx++) {
             const uint32_t px = bx * 4u;
-            const uint8_t *blk = src + ((size_t)by * bx_n + bx) * 16u;
+            const uint8_t *blk = src + ((size_t)by * bx_n + bx) * gbpb;
             uint8_t *out = dst + (size_t)py * pitch + (size_t)px * out_bpp;
             if (dec == 1) {
                 bcn::DecodeBc7(blk, out, px, py, w, h);
+            } else if (dec == 8) {
+                bcn::DecodeBc1(blk, out, px, py, w, h);
+            } else if (dec == 9) {
+                bcn::DecodeBc2(blk, out, px, py, w, h);
+            } else if (dec == 10) {
+                bcn::DecodeBc3(blk, out, px, py, w, h);
+            } else if (dec == 11 || dec == 12) {
+                bcn::DecodeBc4(blk, out, px, py, w, h, dec == 12);
+            } else if (dec == 13 || dec == 14) {
+                bcn::DecodeBc5(blk, out, px, py, w, h, dec == 14);
             } else if (dec == 2 || dec == 3) {
                 bcn::DecodeBc6(blk, out, px, py, w, h, dec == 2);
             } else if (dec == 4 || dec == 5) {
