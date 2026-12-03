@@ -17,7 +17,7 @@
 #include <string.h>
 
 enum { NQ = 8192, DESC = 96 };   // NQ: room for DM_VK_GPUPROF_SPLIT=1 over a frame of ~4,000 draws
-enum { NK = 4 };
+enum { NK = 16 };
 typedef struct { char k; uint64_t key, pkey; uint32_t n; uint64_t work; } gp_key;   // k: 'v' vertex draw, 'm' mesh draw, 'c' dispatch
 typedef struct { uint32_t nv, nm, nc, nk; gp_key key[NK]; } gp_what;
 typedef struct { const char *file; int line; int kind; uint64_t draws, passes, ops; char desc[DESC]; gp_what w; } gp_mark;   // kind: 0 barrier, 1 submission start, 2 part start, 3 commit
@@ -43,7 +43,7 @@ static void what_str(const gp_what *w, char *o, size_t on) {
     size_t n = (size_t)snprintf(o, on, "; %uv %um %uc", w->nv, w->nm, w->nc);
     gp_key k[NK]; memcpy(k, w->key, sizeof k);
     for (uint32_t a = 0; a < w->nk; a++) for (uint32_t b = a + 1; b < w->nk; b++) if (k[b].n > k[a].n) { gp_key t = k[a]; k[a] = k[b]; k[b] = t; }
-    for (uint32_t a = 0; a < w->nk && a < 2 && n < on; a++)
+    for (uint32_t a = 0; a < w->nk && a < 16 && n < on; a++)
         n += (size_t)snprintf(o + n, on - n, " %c %016llx/%016llx x%u (%llu %s)", k[a].k, (unsigned long long)k[a].key, (unsigned long long)k[a].pkey, k[a].n,
                               (unsigned long long)k[a].work, k[a].k == 'v' ? "vertices" : "workgroups");
     if (w->nk == NK && n < on) snprintf(o + n, on - n, " +more");
@@ -99,14 +99,14 @@ static void report(void) {
          (unsigned long long)g_frame, g_n, tot, pass, npass, disp, ndisp, xfer, bare);
     if (VKA_ENV("DM_VK_GPUPROF_LIST", 0))   // every step in order
         for (int k = 0; k < ns; k++) { const gp_mark *a = &g_m[s[k].i - 1], *b = &g_m[s[k].i];
-            char ws[200]; what_str(&b->w, ws, sizeof ws);
+            char ws[1024]; what_str(&b->w, ws, sizeof ws);
             VLOG("gpu prof: step #%d %.3f ms: %s:%d, %llu draws, %llu ops%s%s%s", s[k].i, s[k].ms, b->file, b->line, (unsigned long long)(b->draws - a->draws),
                  (unsigned long long)(b->ops - a->ops), b->desc[0] ? "; pass " : "", b->desc, ws); }
     if (g_split) split_report(s, ns);   // the steps still in GPU order
     qsort(s, (size_t)ns, sizeof *s, by_ms);
     for (int k = 0; k < ns && k < 16; k++) {
         const gp_mark *a = &g_m[s[k].i - 1], *b = &g_m[s[k].i];
-        char ws[200]; what_str(&b->w, ws, sizeof ws);
+        char ws[1024]; what_str(&b->w, ws, sizeof ws);
         VLOG("gpu prof:  #%d %.3f ms: %s:%d, %llu draws, %llu passes, %llu ops%s%s%s", s[k].i, s[k].ms, b->file, b->line, (unsigned long long)(b->draws - a->draws),
              (unsigned long long)(b->passes - a->passes), (unsigned long long)(b->ops - a->ops), b->desc[0] ? "; pass " : "", b->desc, ws);
     }
