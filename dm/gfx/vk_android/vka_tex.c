@@ -3754,6 +3754,10 @@ static VkImageView view_of(const treg_ent *e, vka_img *im, int vt_want, int stor
     else if (v && v->set_swizzle) m = (VkComponentMapping){swz1(v->swz[0]), swz1(v->swz[1]), swz1(v->swz[2]), swz1(v->swz[3])};
     else if (e->t.set_swz) m = (VkComponentMapping){swz1(e->t.swz & 7), swz1(e->t.swz >> 3 & 7), swz1(e->t.swz >> 6 & 7), swz1(e->t.swz >> 9 & 7)};
     else { int fmt = v && v->set_format ? v->format : e->t.d.format; if (fmt == 0x37 || fmt == 0x6D || fmt == 0x6E || fmt == 0x6F || fmt == 0x70 || (fmt >= 0x71 && fmt <= 0x78) || fmt == 0x99 || fmt == 0x9B) m.a = VK_COMPONENT_SWIZZLE_ONE; }
+    if (!storage && (m.r || m.g || m.b || m.a) && getenv("PN_PVRC_LOG_DIAG") && atoi(getenv("PN_PVRC_LOG_DIAG")) != 0) {
+        static _Atomic int n_swz; if (atomic_fetch_add(&n_swz, 1) < 32) VLOG("[diag] view swizzle: serial=%llu nvn_fmt=%#x vk=%d swz=(%d,%d,%d,%d)", (unsigned long long)im->serial, (unsigned)(v && v->set_format ? v->format : e->t.d.format), (int)im->f.vk, (int)m.r, (int)m.g, (int)m.b, (int)m.a);
+    }
+    if (!storage && getenv("PN_PVRC_ID_SWIZZLE") && atoi(getenv("PN_PVRC_ID_SWIZZLE")) != 0) m = (VkComponentMapping){0};
     VkImageViewType vt = vt_want >= 0 ? (VkImageViewType)vt_want : view_type(tgt, na);
     // What the image's type lets the view be (img_create: 3D for a 3D target, 1D for the 1D targets, cube-compatible for square 2D images of whole cubes).
     // PEANUTS: a 3D image also takes a 2D or 2D-array view of one or more of its depth slices (img_create's VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, Vulkan 1.1
