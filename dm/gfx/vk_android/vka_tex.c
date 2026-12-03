@@ -3754,7 +3754,7 @@ static VkImageView view_of(const treg_ent *e, vka_img *im, int vt_want, int stor
     else if (v && v->set_swizzle) m = (VkComponentMapping){swz1(v->swz[0]), swz1(v->swz[1]), swz1(v->swz[2]), swz1(v->swz[3])};
     else if (e->t.set_swz) m = (VkComponentMapping){swz1(e->t.swz & 7), swz1(e->t.swz >> 3 & 7), swz1(e->t.swz >> 6 & 7), swz1(e->t.swz >> 9 & 7)};
     else { int fmt = v && v->set_format ? v->format : e->t.d.format; if (fmt == 0x37 || fmt == 0x6D || fmt == 0x6E || fmt == 0x6F || fmt == 0x70 || (fmt >= 0x71 && fmt <= 0x78) || fmt == 0x99 || fmt == 0x9B) m.a = VK_COMPONENT_SWIZZLE_ONE; }
-    if (!storage && (m.r || m.g || m.b || m.a) && getenv("PN_PVRC_LOG_DIAG") && atoi(getenv("PN_PVRC_LOG_DIAG")) != 0) {
+    if (!storage && ((m.r && m.r != 3) || (m.g && m.g != 4) || (m.b && m.b != 5) || (m.a && m.a != 6)) && getenv("PN_PVRC_LOG_DIAG") && atoi(getenv("PN_PVRC_LOG_DIAG")) != 0) {
         static _Atomic int n_swz; if (atomic_fetch_add(&n_swz, 1) < 32) VLOG("[diag] view swizzle: serial=%llu nvn_fmt=%#x vk=%d swz=(%d,%d,%d,%d)", (unsigned long long)im->serial, (unsigned)(v && v->set_format ? v->format : e->t.d.format), (int)im->f.vk, (int)m.r, (int)m.g, (int)m.b, (int)m.a);
     }
     if (!storage && getenv("PN_PVRC_ID_SWIZZLE") && atoi(getenv("PN_PVRC_ID_SWIZZLE")) != 0) m = (VkComponentMapping){0};

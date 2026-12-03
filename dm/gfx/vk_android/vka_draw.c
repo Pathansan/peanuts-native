@@ -910,8 +910,12 @@ static VkFormat vin_format(int f, int want, int *changed, int *retype) {
         VkFormat p = f == 0x3D ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : f == 0x69 ? VK_FORMAT_A2B10G10R10_SNORM_PACK32 : f == 0x3F ? VK_FORMAT_B10G11R11_UFLOAT_PACK32 : f == 0x9A ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_UNDEFINED;
         if (p && getenv("PN_PVRC_LOG_DIAG") && atoi(getenv("PN_PVRC_LOG_DIAG")) != 0) {
             static _Atomic uint32_t seen_p; uint32_t bit = f == 0x3D ? 1u : f == 0x69 ? 2u : f == 0x3F ? 4u : 8u;
-            if (!(atomic_fetch_or(&seen_p, bit) & bit)) VLOG("[diag] packed vertex attr: nvn_fmt=%#x vk=%d want=%d", f, (int)p, want);
+            if (!(atomic_fetch_or(&seen_p, bit) & bit)) {
+                VkFormatProperties fp; vk.vkGetPhysicalDeviceFormatProperties(V.pd, p, &fp);
+                VLOG("[diag] packed vertex attr: nvn_fmt=%#x vk=%d want=%d vbuf_feat=%d", f, (int)p, want, !!(fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT));
+            }
         }
+        if (f == 0x69 && getenv("PN_PVRC_ZERO_69") && atoi(getenv("PN_PVRC_ZERO_69")) != 0) return VK_FORMAT_UNDEFINED;
         if (p && want != DMSH_VK_TYPE_FLOAT) { *changed = 1; return want == DMSH_VK_TYPE_UINT ? VK_FORMAT_R32_UINT : VK_FORMAT_R32_SINT; }
         return p;
     }
