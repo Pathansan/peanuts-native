@@ -3249,11 +3249,15 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
 
     PT(3);
     if (!mesh) vin_build_kept(d, sh[0], &k);
-    if (!mesh && fs && getenv("PN_PVRC_LOG_VA") && (fs->key == 0xb7a1b218f3566864ULL || fs->key == 0x25e8e57a8bfdfbeeULL || fs->key == 0x4940f9f3f630090dULL)) {
+    if (!mesh && fs && getenv("PN_PVRC_LOG_VA") && (fs->key == 0xb7a1b218f3566864ULL || fs->key == 0x25e8e57a8bfdfbeeULL)) {
         static _Atomic int nva_log;
         if (atomic_fetch_add(&nva_log, 1) < 12) {
             char buf[256]; size_t o = 0; buf[0] = 0;
-            for (int a = 0; a < 16 && o < sizeof buf; a++) if (k.va[a].used) o += (size_t)snprintf(buf + o, sizeof buf - o, " a%d:vk%u", a, k.va[a].fmt);
+            for (uint32_t a = 0; a < VI.na && o < sizeof buf; a++) {
+                uint32_t loc = VI.a[a].location;
+                int nf = (loc < 16 && (int)loc < d->nattr) ? d->attr[loc].fmt : 0;
+                o += (size_t)snprintf(buf + o, sizeof buf - o, " l%u:n%#x/v%u", loc, nf, (unsigned)VI.a[a].format);
+            }
             VLOG("[diag] va: vs=%016llx fs=%016llx%s", sh[0] ? (unsigned long long)sh[0]->key : 0ULL, (unsigned long long)fs->key, buf);
         }
     }
