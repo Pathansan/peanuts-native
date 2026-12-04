@@ -3233,6 +3233,14 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
             if (VKA_ENV("DM_VK_BLEND_COPY", 1) && k.att[i].src == VK_BLEND_FACTOR_ONE && k.att[i].dst == VK_BLEND_FACTOR_ZERO && k.att[i].op == VK_BLEND_OP_ADD &&
                 k.att[i].srca == VK_BLEND_FACTOR_ONE && k.att[i].dsta == VK_BLEND_FACTOR_ZERO && k.att[i].opa == VK_BLEND_OP_ADD) k.att[i] = (typeof(k.att[i])){.mask = (uint8_t)(m & fs->fcomp[i])};   // as an unblended target's state, so the pipelines are shared
         }
+        if (fs && getenv("PN_PVRC_ZERO_ATT") && (fs->key == 0xb7a1b218f3566864ULL || fs->key == 0x6ecb594e764100a2ULL || fs->key == 0x25e8e57a8bfdfbeeULL || fs->key == 0xacb7e105025372ebULL || fs->key == 0xf57fa70a7190df7bULL)) {
+            int za = atoi(getenv("PN_PVRC_ZERO_ATT"));
+            if ((int)i == za) {
+                static _Atomic int zlog;
+                if (atomic_fetch_add(&zlog, 1) < 8) VLOG("[diag] zero_att: fs=%016llx att=%u fmt=%u ncolor=%u old_mask=%#x", (unsigned long long)fs->key, i, R.cf[i], R.ncolor, k.att[i].mask);
+                k.att[i].mask = 0;
+            }
+        }
     }
     if (src1_used) VRED_ONCE("a SRC1 blend factor with no dual-source module (MOD_DUAL; the profile's dual_want.tsv) or no dualSrcBlend: the second source reads as zero");
 
