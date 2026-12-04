@@ -3241,11 +3241,22 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
                 k.att[i].mask = 0;
             }
         }
+        if (i == 2 && fs && getenv("PN_PVRC_C2_MASK") && (fs->key == 0xb7a1b218f3566864ULL || fs->key == 0x6ecb594e764100a2ULL || fs->key == 0x25e8e57a8bfdfbeeULL || fs->key == 0xacb7e105025372ebULL || fs->key == 0xf57fa70a7190df7bULL)) {
+            k.att[2].mask = (uint8_t)strtoul(getenv("PN_PVRC_C2_MASK"), NULL, 0);
+        }
     }
     if (src1_used) VRED_ONCE("a SRC1 blend factor with no dual-source module (MOD_DUAL; the profile's dual_want.tsv) or no dualSrcBlend: the second source reads as zero");
 
     PT(3);
     if (!mesh) vin_build_kept(d, sh[0], &k);
+    if (!mesh && fs && getenv("PN_PVRC_LOG_VA") && (fs->key == 0xb7a1b218f3566864ULL || fs->key == 0x25e8e57a8bfdfbeeULL || fs->key == 0x4940f9f3f630090dULL)) {
+        static _Atomic int nva_log;
+        if (atomic_fetch_add(&nva_log, 1) < 12) {
+            char buf[256]; size_t o = 0; buf[0] = 0;
+            for (int a = 0; a < 16 && o < sizeof buf; a++) if (k.va[a].used) o += (size_t)snprintf(buf + o, sizeof buf - o, " a%d:vk%u", a, k.va[a].fmt);
+            VLOG("[diag] va: vs=%016llx fs=%016llx%s", sh[0] ? (unsigned long long)sh[0]->key : 0ULL, (unsigned long long)fs->key, buf);
+        }
+    }
     PT(4);
     VkPipeline p = vka_gfx_pipeline(sh, &lay, &k);
     int warm = !p && vka_pso_last_pending();   // PEANUTS: being made in the background, not refused (g_skip_warm)
