@@ -71,7 +71,9 @@ In `DM_VK_GPUPROF=30 DM_VK_GPUPROF_LIST=1`:
 - Every character/Pokémon skinning draw runs a `Begin → Draw → End` transform feedback sequence inside a `64x64x1 c0:76..c5:76` (`RGBA32F`) pass under `rasterizerDiscardEnable`.
 - `vka_tf_state` (`End`/`Pause`) previously called `vka_rp_end()` after every single draw, splitting back-to-back skinning draws into 19–44 separate `64x64` 6-attachment `RGBA32F` render passes (`25.19 ms` in village) and 19–44 `vka_tf_flush` barriers + copies (`6.57 ms` in village).
 
-### Fix (`dm/gfx/vk_android/vka_tf.c`, `vka_tf.h`, `vka_draw.c`)
-- Added `DM_VK_TF_BATCH` (default `1`): queues the 32-byte control-buffer writes (`g_ctl_pend`) in `vka_tf_state` alongside `g_pend` and flushes them together in `vka_tf_flush` when the pass actually ends (or before a non-TF draw / barrier).
-- **Verified on Pixel 10 Pro XL (`58181FDCQ0035M`, commit `358637b`):**
-  - Beach/field scene (`DM_VK_GPUPROF=30`): collapsed 19 separate `64x64` passes (`141` timestamps, `36.01 ms` GPU, `~27 FPS`) into **1 `64x64` pass** (`0.515–1.511 ms` for all 20 draws) + **1 `vka_tf_flush`** (`0.08–0.33 ms`), dropping GPU time to **`26.01 ms`** (`89–90` timestamps) and raising HUD FPS to **`35 FPS`**.
+### Fix (`dm/gfx/vk_android/vka_tf.c`, `vka_tf.h`, `vka_draw.c`, `vka_mem.c`, `vka_fd_alias.h`)
+- **`DM_VK_TF_BATCH` (default `1`):** Queues the 32-byte control-buffer writes (`g_ctl_pend`) in `vka_tf_state` alongside `g_pend` and flushes them together in `vka_tf_flush` when the pass actually ends (or before a non-TF draw / barrier), collapsing 19–44 separate `64x64` TF passes into 1 pass.
+- **`DM_VK_TF_DIRECT` (default `1`):** Adds `VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT` to guest pool buffers (`vka_mem.c`, `vka_fd_alias.h`) when `V.xfb` is enabled, binding guest TF destination buffers directly in `vkCmdBindTransformFeedbackBuffersEXT` whenever contiguous in placed guest RAM—eliminating the staging buffer, `vkCmdCopyBuffer`, and `TRANSFORM_FEEDBACK → TRANSFER` barrier (`2.9–6.3 ms`).
+- **Verified on Pixel 10 Pro XL (`58181FDCQ0035M`, commits `358637b` + `5a93cf8`):**
+  - `DM_VK_TF_BATCH`: collapsed 19 separate `64x64` passes into **1 `64x64` pass** (`0.515–1.511 ms`).
+  - `DM_VK_TF_DIRECT`: confirmed `0 ranges copied into the game's buffers so far, direct=1`; on the beach/field scene, `GPU busy p50` dropped to **`20.1–22.2 ms`**, `vkQueueSubmit` driver CPU time dropped to **`4.2–4.3 ms`** (`< 1.3 ms` replay `queue submit`), and frame rate reached **`37.9–39.6 fps`** (`25.3–26.4 ms`).
