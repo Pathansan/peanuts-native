@@ -470,6 +470,43 @@ static void pvr_invert_frontfacing(uint32_t **words, size_t *bytes) {
     *words = out;
     *bytes = o * sizeof *out;
 }
+// PEANUTS: PowerVR D-Series (26.1@6967606) canonicalizes NaN bit patterns (e.g. 0xFFFFFFFF = -1 from
+// OpSelect %int %cond %int_n1 %int_0) when bitcast to float and back to int, turning -1 into +0x7FC00000.
+// Bypass OpBitcast %int32 (OpBitcast %float32 %src_int32) directly to %src_int32 so NaN-shaped ints
+// never enter a float register.
+static void pvr_bitcast_roundtrip(uint32_t **words, size_t *bytes) {
+    if (!VKA_ENV("DM_VK_PVR_BC_FIX", V.driver_id == VK_DRIVER_ID_IMAGINATION_PROPRIETARY)) return;
+    uint32_t *w = *words; size_t nw = *bytes / 4;
+    if (nw < 5) return;
+    uint32_t bound = w[3], f32_ty = 0, i32_ty = 0, u32_ty = 0;
+    if (!bound || bound > (1u << 22)) return;
+    for (size_t i = 5; i < nw;) {
+        uint32_t ln = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!ln || ln > nw - i) return;
+        if (op == 22u && ln >= 3u && w[i + 2] == 32u) f32_ty = w[i + 1];
+        else if (op == 21u && ln >= 4u && w[i + 2] == 32u) { if (w[i + 3]) i32_ty = w[i + 1]; else u32_ty = w[i + 1]; }
+        else if (op == 248u) break; // OpFunction
+        i += ln;
+    }
+    if (!f32_ty || (!i32_ty && !u32_ty)) return;
+    uint32_t *f_from = calloc(bound, sizeof *f_from);
+    uint8_t *is_int32 = calloc(bound, 1);
+    if (!f_from || !is_int32) { free(f_from); free(is_int32); return; }
+    for (size_t i = 5; i < nw;) {
+        uint32_t ln = w[i] >> 16, op = w[i] & 0xffffu;
+        if (ln >= 3u && op != 5u && op != 6u && op != 71u && op != 72u && op != 332u && op != 5632u && op != 5633u) {
+            uint32_t rt = w[i + 1], rid = w[i + 2];
+            if (rid < bound && ((i32_ty && rt == i32_ty) || (u32_ty && rt == u32_ty))) is_int32[rid] = 1;
+            if (op == 124u && ln == 4u && w[i + 3] < bound) {
+                if (rt == f32_ty && rid < bound && is_int32[w[i + 3]]) f_from[rid] = w[i + 3];
+                else if (((i32_ty && rt == i32_ty) || (u32_ty && rt == u32_ty)) && f_from[w[i + 3]]) w[i + 3] = f_from[w[i + 3]];
+            }
+        }
+        i += ln;
+    }
+    free(f_from);
+    free(is_int32);
+}
 
 static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_t *nb) {
     if (e->stage == DMSH_VK_STAGE_FS) {   // PEANUTS(upstream-candidate): apply depth precision to existing packs and every derived pixel module.
@@ -481,6 +518,7 @@ static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_
     if (e->flags & DMSH_VK_F_SUBGROUP) quad_shfl(key, e->stage, w, nb);   // PEANUTS: quad shuffles keep their helper lanes
     gs_fill(key, e->stage, w, nb);
     vka_tf_prep(key, w, nb);   // PEANUTS: a transform feedback capture variant's words get their capture (vka_tf.c; a key of no variant, every library key among them: untouched)
+    pvr_bitcast_roundtrip(w, nb);
     if (e->stage == DMSH_VK_STAGE_FS) pvr_invert_frontfacing(w, nb);
 }
 // PEANUTS begin: tables of texture handles read through the texture pool (vka_spv_table_pool has the why: the translator's 32-element arrays over Hogwarts Legacy's
