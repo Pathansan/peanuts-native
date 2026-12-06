@@ -430,6 +430,44 @@ static void quad_shfl(uint64_t key, int stage, uint32_t **w, size_t *nb) {
 }
 // PEANUTS end
 // The library's words for a module, made ready for this device: subgroups of one lane where the stage has none (single_lane), a geometry shader's empty runs filled (gs_fill)
+// PEANUTS: PowerVR D-Series (26.1@6967606) miscompiles 32-bit OpBitFieldUExtract when offset + count == 32
+// (e.g. offset=24, count=8 returning 0, dropping the red channel of packed RGBA8 tints in ha_light#var72).
+// Replace in-place with OpShiftRightLogical (5 words) + OpNop (1 word), which is mathematically identical.
+static void pvr_bfe32_fix(uint32_t *w, size_t nw) {
+    if (!VKA_ENV("DM_VK_PVR_BFE_FIX", V.driver_id == VK_DRIVER_ID_IMAGINATION_PROPRIETARY) || nw < 5) return;
+    uint32_t i32[8]; int ni = 0;
+    struct { uint32_t id, val; } c[64]; int nc = 0;
+    int patched = 0;
+    for (size_t i = 5; i < nw;) {
+        uint32_t ln = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!ln || ln > nw - i) break;
+        if (op == 21u && ln == 4u && w[i + 2] == 32u && ni < 8) i32[ni++] = w[i + 1];
+        else if (op == 43u && ln == 4u && nc < 64) {
+            int ok = 0; for (int k = 0; k < ni; k++) if (i32[k] == w[i + 1]) { ok = 1; break; }
+            if (ok) { c[nc].id = w[i + 2]; c[nc].val = w[i + 3]; nc++; }
+        } else if (op == 203u && ln == 6u) {
+            int ok = 0; for (int k = 0; k < ni; k++) if (i32[k] == w[i + 1]) { ok = 1; break; }
+            if (ok) {
+                uint32_t off = UINT32_MAX, cnt = UINT32_MAX;
+                for (int k = 0; k < nc; k++) {
+                    if (c[k].id == w[i + 4]) off = c[k].val;
+                    if (c[k].id == w[i + 5]) cnt = c[k].val;
+                }
+                if (off <= 32u && cnt <= 32u && off + cnt == 32u) {
+                    w[i] = (5u << 16) | 194u;   // OpShiftRightLogical
+                    w[i + 5] = (1u << 16) | 0u;  // OpNop
+                    patched++;
+                }
+            }
+        }
+        i += ln;
+    }
+    if (patched) {
+        static _Atomic int nlog;
+        if (atomic_fetch_add(&nlog, 1) < 8) VLOG("pvr_bfe32_fix: patched %d OpBitFieldUExtract (offset+count==32) -> OpShiftRightLogical", patched);
+    }
+}
+
 static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_t *nb) {
     if (e->stage == DMSH_VK_STAGE_FS) {   // PEANUTS(upstream-candidate): apply depth precision to existing packs and every derived pixel module.
         size_t count = 0;
@@ -440,6 +478,7 @@ static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_
     if (e->flags & DMSH_VK_F_SUBGROUP) quad_shfl(key, e->stage, w, nb);   // PEANUTS: quad shuffles keep their helper lanes
     gs_fill(key, e->stage, w, nb);
     vka_tf_prep(key, w, nb);   // PEANUTS: a transform feedback capture variant's words get their capture (vka_tf.c; a key of no variant, every library key among them: untouched)
+    pvr_bfe32_fix(*w, *nb / sizeof **w);
 }
 // PEANUTS begin: tables of texture handles read through the texture pool (vka_spv_table_pool has the why: the translator's 32-element arrays over Hogwarts Legacy's
 // 512-entry reflection capture table). An entry's records of kind TEX_UBO with a count (a combined image sampler array whose element k is the handle at byte off + 8 k of
@@ -551,30 +590,6 @@ static VkShaderModule spv_module(const vka_shlib *L, const dmsh_vk_entry *e, con
     }
     if (fcomp && vka_spv_fout_comps(w, nb / 4, fcomp)) memset(fcomp, 0xf, 8);   // a pixel shader's output components (the colour write mask: vka_draw.c)
     prep_words(e, key, &w, &nb);
-    if (key == 0x73f1192ee209ab42ULL && getenv("PN_PVRC_LIGHT_DIAG")) {
-        int ld = atoi(getenv("PN_PVRC_LIGHT_DIAG"));
-        if (ld >= 1 && ld <= 11) {
-            uint32_t rep[3] = {
-                ld == 1 ? 2382u : ld == 3 ? 2855u : ld == 4 ? 2968u : ld == 5 ? 4358u : ld == 6 ? 4823u : ld == 7 ? 4346u : ld == 8 ? 3766u : ld == 9 ? 4941u : ld == 10 ? 5068u : ld == 11 ? 5107u : 5142u,
-                ld == 1 ? 2384u : ld == 3 ? 2884u : ld == 4 ? 2972u : ld == 5 ? 4360u : ld == 6 ? 4844u : ld == 7 ? 4347u : ld == 8 ? 3760u : ld == 9 ? 4945u : ld == 10 ? 5069u : ld == 11 ? 5111u : 5146u,
-                ld == 1 ? 2386u : ld == 3 ? 2913u : ld == 4 ? 2976u : ld == 5 ? 4362u : ld == 6 ? 4858u : ld == 7 ? 4348u : ld == 8 ? 3763u : ld == 9 ? 4949u : ld == 10 ? 5070u : ld == 11 ? 5115u : 5150u};
-            size_t nw = nb / 4;
-            for (size_t i = 5; i < nw;) {
-                uint32_t ln = w[i] >> 16, op = w[i] & 0xffffu;
-                if (!ln || ln > nw - i) break;
-                if (op == 62u && ln == 3u) {
-                    if (ld != 2 && w[i+1] == 5155u) w[i+2] = rep[0];
-                    else if (ld != 2 && w[i+1] == 5157u) w[i+2] = rep[1];
-                    else if (ld != 2 && w[i+1] == 5159u) w[i+2] = rep[2];
-                    else if (w[i+1] == 5521u) w[i+2] = rep[0];
-                    else if (w[i+1] == 5523u) w[i+2] = rep[1];
-                    else if (w[i+1] == 5525u) w[i+2] = rep[2];
-                }
-                i += ln;
-            }
-            VLOG("[diag] light_diag=%d patched 73f1192ee209ab42", ld);
-        }
-    }
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nb, .pCode = w};
     VkShaderModule mod = VK_NULL_HANDLE; VkResult r = vk.vkCreateShaderModule(V.dev, &ci, NULL, &mod);
     free(w);
