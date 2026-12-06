@@ -522,6 +522,63 @@ static void pvr_bitcast_roundtrip(uint64_t key, uint32_t **words, size_t *bytes)
     free(int_rt);
 }
 
+// PEANUTS: PowerVR D-Series gets 2x ALU throughput and lower register pressure from FP16 (RelaxedPrecision).
+// Decorate fragment float32/vec arithmetic ops with RelaxedPrecision (0) when DM_VK_PVR_FP16 is set
+// (1 = all FS, 2 = deferred lighting/post shaders only).
+static void pvr_relaxed_precision(uint64_t key, uint32_t **words, size_t *bytes) {
+    int mode = VKA_ENV("DM_VK_PVR_FP16", 0);
+    if (!mode) return;
+    if (mode == 2 && key != 0x3be95ee5087724c5ULL && key != 0xfa3842a1714385d7ULL &&
+        key != 0x73f1192ee209ab42ULL && key != 0x65ef28e5be8fae46ULL) return;
+    uint32_t *w = *words; size_t nw = *bytes / 4;
+    if (nw < 5) return;
+    uint32_t f32_ty = 0, fvec[4] = {0}; int nfv = 0;
+    size_t decor_end = 5;
+    for (size_t i = 5; i < nw;) {
+        uint32_t ln = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!ln || ln > nw - i) return;
+        if (op == 22u && ln >= 3u && w[i + 2] == 32u) f32_ty = w[i + 1];
+        else if (op == 23u && ln >= 4u && f32_ty && w[i + 2] == f32_ty && nfv < 4) fvec[nfv++] = w[i + 1];
+        else if (op == 71u || op == 72u || op == 73u || op == 74u || op == 75u) decor_end = i + ln;
+        else if (op == 248u) break;
+        if ((op >= 19u && op <= 23u) && decor_end == 5) decor_end = i;
+        i += ln;
+    }
+    if (!f32_ty) return;
+    size_t ndec = 0;
+    for (size_t i = decor_end; i < nw;) {
+        uint32_t ln = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!ln || ln > nw - i) return;
+        if ((op == 12u || op == 127u || op == 129u || op == 131u || op == 133u || op == 136u || op == 142u || op == 144u || op == 146u) && ln >= 3u) {
+            uint32_t rt = w[i + 1];
+            int match = (rt == f32_ty);
+            for (int k = 0; k < nfv && !match; k++) if (rt == fvec[k]) match = 1;
+            if (match) ndec++;
+        }
+        i += ln;
+    }
+    if (!ndec) return;
+    uint32_t *out = malloc((nw + ndec * 3u) * sizeof *out);
+    if (!out) return;
+    memcpy(out, w, decor_end * sizeof *out);
+    size_t o = decor_end;
+    for (size_t i = decor_end; i < nw;) {
+        uint32_t ln = w[i] >> 16, op = w[i] & 0xffffu;
+        if ((op == 12u || op == 127u || op == 129u || op == 131u || op == 133u || op == 136u || op == 142u || op == 144u || op == 146u) && ln >= 3u) {
+            uint32_t rt = w[i + 1];
+            int match = (rt == f32_ty);
+            for (int k = 0; k < nfv && !match; k++) if (rt == fvec[k]) match = 1;
+            if (match) { out[o++] = (3u << 16) | 71u; out[o++] = w[i + 2]; out[o++] = 0u; }
+        }
+        i += ln;
+    }
+    memcpy(out + o, w + decor_end, (nw - decor_end) * sizeof *out);
+    o += nw - decor_end;
+    free(w);
+    *words = out;
+    *bytes = o * sizeof *out;
+}
+
 static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_t *nb) {
     if (e->stage == DMSH_VK_STAGE_FS) {   // PEANUTS(upstream-candidate): apply depth precision to existing packs and every derived pixel module.
         size_t count = 0;
@@ -534,6 +591,7 @@ static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_
     vka_tf_prep(key, w, nb);   // PEANUTS: a transform feedback capture variant's words get their capture (vka_tf.c; a key of no variant, every library key among them: untouched)
     pvr_bitcast_roundtrip(key, w, nb);
     if (e->stage == DMSH_VK_STAGE_FS) pvr_invert_frontfacing(key, w, nb);
+    if (e->stage == DMSH_VK_STAGE_FS) pvr_relaxed_precision(key, w, nb);
 }
 // PEANUTS begin: tables of texture handles read through the texture pool (vka_spv_table_pool has the why: the translator's 32-element arrays over Hogwarts Legacy's
 // 512-entry reflection capture table). An entry's records of kind TEX_UBO with a count (a combined image sampler array whose element k is the handle at byte off + 8 k of
