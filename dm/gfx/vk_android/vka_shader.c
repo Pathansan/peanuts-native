@@ -553,10 +553,11 @@ static VkShaderModule spv_module(const vka_shlib *L, const dmsh_vk_entry *e, con
     prep_words(e, key, &w, &nb);
     if (key == 0x73f1192ee209ab42ULL && getenv("PN_PVRC_LIGHT_DIAG")) {
         int ld = atoi(getenv("PN_PVRC_LIGHT_DIAG"));
-        if (ld >= 1 && ld <= 4) {
-            uint32_t rep[3] = {ld == 1 ? 2382u : ld == 3 ? 2855u : ld == 4 ? 2968u : 5142u,
-                               ld == 1 ? 2384u : ld == 3 ? 2884u : ld == 4 ? 2972u : 5146u,
-                               ld == 1 ? 2386u : ld == 3 ? 2913u : ld == 4 ? 2976u : 5150u};
+        if (ld >= 1 && ld <= 8) {
+            uint32_t rep[3] = {
+                ld == 1 ? 2382u : ld == 3 ? 2855u : ld == 4 ? 2968u : ld == 5 ? 4358u : ld == 6 ? 4823u : ld == 7 ? 4346u : ld == 8 ? 3766u : 5142u,
+                ld == 1 ? 2384u : ld == 3 ? 2884u : ld == 4 ? 2972u : ld == 5 ? 4360u : ld == 6 ? 4844u : ld == 7 ? 4347u : ld == 8 ? 3760u : 5146u,
+                ld == 1 ? 2386u : ld == 3 ? 2913u : ld == 4 ? 2976u : ld == 5 ? 4362u : ld == 6 ? 4858u : ld == 7 ? 4348u : ld == 8 ? 3763u : 5150u};
             size_t nw = nb / 4;
             for (size_t i = 5; i < nw;) {
                 uint32_t ln = w[i] >> 16, op = w[i] & 0xffffu;
