@@ -435,7 +435,8 @@ static void quad_shfl(uint64_t key, int stage, uint32_t **w, size_t *nb) {
 // ha_standard.bnsh) write -N into the G-buffer, making dot(N, V) <= 0 and flooding surfaces with rim-fog.
 // Invert OpLoad %bool %gl_FrontFacing -> OpLogicalNot in fragment shaders on PowerVR.
 static void pvr_invert_frontfacing(uint64_t key, uint32_t **words, size_t *bytes) {
-    int mode = VKA_ENV("DM_VK_PVR_FF_FIX", V.driver_id == VK_DRIVER_ID_IMAGINATION_PROPRIETARY);
+    (void)key;
+    int mode = VKA_ENV("DM_VK_PVR_FF_FIX", V.driver_id == VK_DRIVER_ID_IMAGINATION_PROPRIETARY ? 2 : 0);
     if (!mode) return;
     uint32_t *w = *words; size_t nw = *bytes / 4;
     if (nw < 5) return;
@@ -476,13 +477,13 @@ static void pvr_invert_frontfacing(uint64_t key, uint32_t **words, size_t *bytes
     free(w);
     *words = out;
     *bytes = o * sizeof *out;
-    static _Atomic int n; if (atomic_fetch_add(&n, 1) < 16) VLOG("pvr_ff: shader %016llx mode=%d nloads=%zu", (unsigned long long)key, mode, nloads);
 }
 // PEANUTS: PowerVR D-Series (26.1@6967606) canonicalizes NaN bit patterns (e.g. 0xFFFFFFFF = -1 from
 // OpSelect %int %cond %int_n1 %int_0) when bitcast to float and back to int, turning -1 into +0x7FC00000.
 // Bypass OpBitcast %int32 (OpBitcast %float32 %src_int32) directly to %src_int32 so NaN-shaped ints
 // never enter a float register.
 static void pvr_bitcast_roundtrip(uint64_t key, uint32_t **words, size_t *bytes) {
+    (void)key;
     if (!VKA_ENV("DM_VK_PVR_BC_FIX", V.driver_id == VK_DRIVER_ID_IMAGINATION_PROPRIETARY)) return;
     uint32_t *w = *words; size_t nw = *bytes / 4;
     if (nw < 5) return;
@@ -501,6 +502,7 @@ static void pvr_bitcast_roundtrip(uint64_t key, uint32_t **words, size_t *bytes)
     uint32_t *int_rt = calloc(bound, sizeof *int_rt);
     if (!f_from || !int_rt) { free(f_from); free(int_rt); return; }
     int hits = 0;
+    (void)hits;
     for (size_t i = 5; i < nw;) {
         uint32_t ln = w[i] >> 16, op = w[i] & 0xffffu;
         if (ln >= 3u && op != 5u && op != 6u && op != 71u && op != 72u && op != 332u && op != 5632u && op != 5633u) {
@@ -518,7 +520,6 @@ static void pvr_bitcast_roundtrip(uint64_t key, uint32_t **words, size_t *bytes)
     }
     free(f_from);
     free(int_rt);
-    if (hits) { static _Atomic int n; if (atomic_fetch_add(&n, 1) < 16) VLOG("pvr_bc: shader %016llx hits=%d", (unsigned long long)key, hits); }
 }
 
 static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_t *nb) {

@@ -31,30 +31,36 @@
 
 ---
 
-## 3. Open Issue #1: Cyan Hut / Cart / Rocks / Tree Trunks
+## 3. Solved: Cyan Hut / Cart / Rocks / Tree Trunks (`ha_standard` / `ha_light#var72`)
 
 ### Symptom
-The hut, cart, rocks, and tree trunks render **teal/cyan** (looks like the red channel is missing/zeroed), while barrels right next to the hut, ground, hills, grass, tree leaves, characters, and UI render with normal colors.
+The hut, cart, rocks, and tree trunks rendered **teal/cyan**, while barrels, ground, hills, grass, tree leaves, characters, and UI rendered with normal colors.
 
-### Narrowed-Down Shaders (`DM_VK_SKIP_FS`)
-All 5 offending fragment shaders run in the main G-buffer pass (`step #68` / `#70`: `1920x1080x1 c1:43C c2:37C c3:37C c4:122C d:129`, where `43=RGBA8_SRGB`, `37=RGBA8_UNORM`, `122=B10G11R11_UFLOAT_PACK32`):
-- **Hut / cart / rocks:** `b7a1b218f3566864` (VS `bcf5665ca72cf59c`), `6ecb594e764100a2` (VS `bcf5665ca72cf59c`)
-- **Tree trunks:** `25e8e57a8bfdfbee` (VS `3f05dbef9c0f8dd7`, `3beb358702ba8975`), `acb7e105025372eb` (VS `3beb358702ba8975`), `f57fa70a7190df7b` (VS `dd482753b8a5e6b5`)
+| Before (`DM_VK_PVR_FF_FIX=1` / unpatched) | After (`DM_VK_PVR_FF_FIX=2` + `DM_VK_PVR_BC_FIX=1`) |
+|---|---|
+| ![Before](images/arceus-powervr-before.png) | ![After](images/arceus-powervr-after.png) |
 
-### Already Ruled Out
-- BC7 -> ASTC 4×4 (`PN_PVRC_SW_BC=0` forcing `RGBA8` still has cyan).
-- `VkComponentMapping` swizzle (`PN_PVRC_ID_SWIZZLE=1` forcing identity still has cyan).
-- Vertex format `0x69` `A2B10G10R10_SNORM_PACK32` (`PN_PVRC_ZERO_69=1` still has cyan).
-- Dynamic vertex input state (`DM_VK_VIN_DYN=0` still has cyan).
-- `DM_VK_UBWC=0`, `DM_VK_SUBGROUP_PIN=0`, `DM_VK_ONE_LANE=1`, `DM_VK_CLASSIC_RP=0`/`1`, `DM_VK_PUSH_DELTA=0`/`1`, `DM_VK_CS_WARM=0`/`1`, `DM_VK_BAR_*` — all still have cyan.
-- SPIR-V inspection: `b7a1b218f3566864` and `25e8e57a8bfdfbee` have structurally identical `loc 1`–`loc 4` outputs to normal-rendering `4940f9f3f630090d`.
+### Exact Root Cause
+1. **Lighting / Fresnel Amplification (`ha_light#var72`, `73f1192ee209ab42`):**
+   - `PN_PVRC_LIGHT_DIAG=6` (outputting the pre-fog lit color right before the rim-fog/height-fog stage) rendered the hut, cart, rocks, and tree trunks in normal brown, proving G-buffer albedo (`c1`) and direct lighting were uncorrupted.
+   - `ha_light#var72` computes a Fresnel rim-fog factor `(1 - max(dot(N, V), 0))^power` (`%4834`) and blends in sky-teal rim fog (`%4692`–`%4694`, `rim_intensity = 0.8` on `ha_standard` props).
+   - `PN_PVRC_PEEK_C2` showed the G-buffer normal `c2` on the hut was `(11, 195, 8, 237)`, which decodes to `N = (-0.577, -0.140, -0.805)` (`N.z < 0`, pointing away from the camera while `V.z > 0`), making `dot(N, V) <= 0` across entire front-facing surfaces and saturating the Fresnel rim fog to 80% sky-teal everywhere.
+2. **G-Buffer Normal Flip Failure (`b7a1b218f3566864`, `6ecb594e764100a2`, `25e8e57a8bfdfbee`, `acb7e105025372eb`, `f57fa70a7190df7b`, `4940f9f3f630090d`):**
+   - All 6 G-buffer fragment shaders load `gl_FrontFacing`, select `-1` (`0xFFFFFFFF`) or `0` (`0x00000000`), and round-trip that integer through a float virtual register before converting back to `float` to choose `+N` vs `-N`:
+     ```spirv
+     %ff   = OpLoad %bool %gl_FrontFacing
+     %mask = OpSelect %int %ff %int_n1 %int_0
+     %freg = OpBitcast %float %mask
+     ...
+     %iret = OpBitcast %int %freg
+     %fval = OpConvertSToF %float %iret
+     ```
+   - On PowerVR D-Series (`26.1@6967606`), `0xFFFFFFFF` is an IEEE-754 NaN bit pattern that gets canonicalized during the `float` round-trip (turning `-1` into `+0x7FC00000`), and dynamic `gl_FrontFacing` with negative viewport height (`1920x-1080`) + `VK_FRONT_FACE_CLOCKWISE` still caused front-facing surfaces to take the `-N` branch.
+   - Verified with `DM_VK_PVR_BC_FIX=1` + `DM_VK_PVR_FF_FIX=2` (`c2` hut normal flipped to `(176, 120, 187, 237)`, hut/cart/rocks/tree trunks render normal brown/grey).
 
-### Next Step to Isolate (`PN_PVRC_ZERO_ATT` on `main`)
-Commit `5764c690` added `PN_PVRC_ZERO_ATT` in `dm/gfx/vk_android/vka_pso.c` (`pstate_fill`): when set to an attachment index (`4`, `3`, `2`, `1`), it sets `P->cb[att].colorWriteMask = 0` for the 5 cyan fragment shaders.
-1. Pull the CI-built APK from `dev-latest` (or Actions) and install via `adb install -r`.
-2. Push `/sdcard/Android/data/dev.nxnative.android/files/env.txt` with `PN_PVRC_ZERO_ATT=4` (`loc 4` = `B10G11R11_UFLOAT_PACK32`):
-   - If cyan disappears → bug is in `loc 4` (`B10G11R11_UFLOAT_PACK32` or UBO feeding it).
-   - Otherwise test `PN_PVRC_ZERO_ATT=2` (normal), `3` (material), `1` (albedo) to isolate the exact attachment, then dump/inspect the bound textures or UBOs for that attachment.
+### Fix (`dm/gfx/vk_android/vka_shader.c`)
+- **`pvr_bitcast_roundtrip` (`DM_VK_PVR_BC_FIX`, default `1` on PowerVR `driver_id = 7`):** Bypasses `OpBitcast %int32 (OpBitcast %float32 %src_int32)` directly to `%src_int32` so NaN-shaped integer bitmasks (`0xFFFFFFFF`) never enter a float register.
+- **`pvr_invert_frontfacing` (`DM_VK_PVR_FF_FIX`, default `2` on PowerVR `driver_id = 7`):** Forces `gl_FrontFacing` to `true` (`raw || !raw`, mode `2`; mode `1` inverts, mode `3` forces `false`, mode `0` disables) in fragment shaders on PowerVR.
 
 ---
 
