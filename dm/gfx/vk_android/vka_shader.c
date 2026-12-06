@@ -509,9 +509,7 @@ static void pvr_bitcast_roundtrip(uint64_t key, uint32_t **words, size_t *bytes)
             if (op == 124u && ln == 4u && w[i + 3] < bound) {
                 if (rt == f32_ty && rid < bound && int_rt[w[i + 3]]) f_from[rid] = w[i + 3];
                 else if (((i32_ty && rt == i32_ty) || (u32_ty && rt == u32_ty)) && f_from[w[i + 3]]) {
-                    uint32_t src = f_from[w[i + 3]];
-                    w[i + 3] = src;
-                    if (int_rt[src] == rt) w[i] = (4u << 16) | 62u; // OpCopyObject
+                    w[i + 3] = f_from[w[i + 3]];
                     hits++;
                 }
             }
