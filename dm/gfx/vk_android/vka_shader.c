@@ -430,6 +430,47 @@ static void quad_shfl(uint64_t key, int stage, uint32_t **w, size_t *nb) {
 }
 // PEANUTS end
 // The library's words for a module, made ready for this device: subgroups of one lane where the stage has none (single_lane), a geometry shader's empty runs filled (gs_fill)
+// PEANUTS: PowerVR D-Series (26.1@6967606) inverts gl_FrontFacing when negative viewport height is used
+// with vkCmdSetFrontFace(VK_FRONT_FACE_CLOCKWISE). Shaders that flip normals on gl_FrontFacing (e.g.
+// ha_standard.bnsh) write -N into the G-buffer, making dot(N, V) <= 0 and flooding surfaces with rim-fog.
+// Invert OpLoad %bool %gl_FrontFacing -> OpLogicalNot in fragment shaders on PowerVR.
+static void pvr_invert_frontfacing(uint32_t **words, size_t *bytes) {
+    if (!VKA_ENV("DM_VK_PVR_FF_FIX", V.driver_id == VK_DRIVER_ID_IMAGINATION_PROPRIETARY)) return;
+    uint32_t *w = *words; size_t nw = *bytes / 4;
+    if (nw < 5) return;
+    uint32_t bound = w[3], ff_var = 0, bool_ty = 0;
+    size_t nloads = 0;
+    for (size_t i = 5; i < nw;) {
+        uint32_t ln = w[i] >> 16, op = w[i] & 0xffffu;
+        if (!ln || ln > nw - i) return;
+        if (op == 71u && ln == 4u && w[i + 2] == 11u && w[i + 3] == 17u) ff_var = w[i + 1];   // OpDecorate BuiltIn FrontFacing
+        else if (op == 20u && ln == 2u) bool_ty = w[i + 1];                                     // OpTypeBool
+        else if (ff_var && bool_ty && op == 61u && ln == 4u && w[i + 1] == bool_ty && w[i + 3] == ff_var) nloads++;
+        i += ln;
+    }
+    if (!ff_var || !bool_ty || !nloads) return;
+    uint32_t *out = malloc((nw + nloads * 4u) * sizeof *out);
+    if (!out) return;
+    memcpy(out, w, 5 * sizeof *out);
+    size_t o = 5;
+    for (size_t i = 5; i < nw;) {
+        uint32_t ln = w[i] >> 16, op = w[i] & 0xffffu;
+        if (op == 61u && ln == 4u && w[i + 1] == bool_ty && w[i + 3] == ff_var) {
+            uint32_t raw_id = bound++;
+            out[o++] = (4u << 16) | 61u; out[o++] = bool_ty; out[o++] = raw_id; out[o++] = ff_var;
+            out[o++] = (4u << 16) | 168u; out[o++] = bool_ty; out[o++] = w[i + 2]; out[o++] = raw_id;
+        } else {
+            memcpy(out + o, w + i, ln * sizeof *out);
+            o += ln;
+        }
+        i += ln;
+    }
+    out[3] = bound;
+    free(w);
+    *words = out;
+    *bytes = o * sizeof *out;
+}
+
 static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_t *nb) {
     if (e->stage == DMSH_VK_STAGE_FS) {   // PEANUTS(upstream-candidate): apply depth precision to existing packs and every derived pixel module.
         size_t count = 0;
@@ -440,6 +481,7 @@ static void prep_words(const dmsh_vk_entry *e, uint64_t key, uint32_t **w, size_
     if (e->flags & DMSH_VK_F_SUBGROUP) quad_shfl(key, e->stage, w, nb);   // PEANUTS: quad shuffles keep their helper lanes
     gs_fill(key, e->stage, w, nb);
     vka_tf_prep(key, w, nb);   // PEANUTS: a transform feedback capture variant's words get their capture (vka_tf.c; a key of no variant, every library key among them: untouched)
+    if (e->stage == DMSH_VK_STAGE_FS) pvr_invert_frontfacing(w, nb);
 }
 // PEANUTS begin: tables of texture handles read through the texture pool (vka_spv_table_pool has the why: the translator's 32-element arrays over Hogwarts Legacy's
 // 512-entry reflection capture table). An entry's records of kind TEX_UBO with a count (a combined image sampler array whose element k is the handle at byte off + 8 k of
@@ -551,26 +593,6 @@ static VkShaderModule spv_module(const vka_shlib *L, const dmsh_vk_entry *e, con
     }
     if (fcomp && vka_spv_fout_comps(w, nb / 4, fcomp)) memset(fcomp, 0xf, 8);   // a pixel shader's output components (the colour write mask: vka_draw.c)
     prep_words(e, key, &w, &nb);
-    if (key == 0x73f1192ee209ab42ULL && getenv("PN_PVRC_LIGHT_DIAG")) {
-        int ld = atoi(getenv("PN_PVRC_LIGHT_DIAG"));
-        if (ld >= 1 && ld <= 3) {
-            uint32_t rep[3] = {
-                ld == 1 ? 2324u : ld == 2 ? 2334u : 2533u,
-                ld == 1 ? 2289u : ld == 2 ? 2337u : 2547u,
-                ld == 1 ? 2497u : ld == 2 ? 2427u : 2550u};
-            size_t nw = nb / 4;
-            for (size_t i = 5; i < nw;) {
-                uint32_t ln = w[i] >> 16, op = w[i] & 0xffffu;
-                if (!ln || ln > nw - i) break;
-                if (op == 62u && ln == 3u) {
-                    if (w[i+1] == 5155u || w[i+1] == 5521u) w[i+2] = rep[0];
-                    else if (w[i+1] == 5157u || w[i+1] == 5523u) w[i+2] = rep[1];
-                    else if (w[i+1] == 5159u || w[i+1] == 5525u) w[i+2] = rep[2];
-                }
-                i += ln;
-            }
-        }
-    }
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nb, .pCode = w};
     VkShaderModule mod = VK_NULL_HANDLE; VkResult r = vk.vkCreateShaderModule(V.dev, &ci, NULL, &mod);
     free(w);
