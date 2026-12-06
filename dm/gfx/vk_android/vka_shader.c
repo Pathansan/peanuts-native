@@ -554,7 +554,7 @@ static VkShaderModule spv_module(const vka_shlib *L, const dmsh_vk_entry *e, con
     if (key == 0x73f1192ee209ab42ULL && getenv("PN_PVRC_LIGHT_DIAG")) {
         int ld = atoi(getenv("PN_PVRC_LIGHT_DIAG"));
         if (ld >= 1 && ld <= 2) {
-            uint32_t rep[3] = {ld == 1 ? 4865u : 4692u, ld == 1 ? 4865u : 4693u, ld == 1 ? 4865u : 4694u};
+            uint32_t rep[3] = {ld == 1 ? 4766u : 4834u, ld == 1 ? 2810u : 4691u, ld == 1 ? 4690u : 4421u};
             size_t nw = nb / 4;
             for (size_t i = 5; i < nw;) {
                 uint32_t ln = w[i] >> 16, op = w[i] & 0xffffu;
