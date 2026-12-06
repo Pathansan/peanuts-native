@@ -551,6 +551,29 @@ static VkShaderModule spv_module(const vka_shlib *L, const dmsh_vk_entry *e, con
     }
     if (fcomp && vka_spv_fout_comps(w, nb / 4, fcomp)) memset(fcomp, 0xf, 8);   // a pixel shader's output components (the colour write mask: vka_draw.c)
     prep_words(e, key, &w, &nb);
+    if (key == 0x73f1192ee209ab42ULL && getenv("PN_PVRC_LIGHT_DIAG")) {
+        int ld = atoi(getenv("PN_PVRC_LIGHT_DIAG"));
+        if (ld >= 1 && ld <= 4) {
+            uint32_t rep[3] = {ld == 1 ? 2382u : ld == 3 ? 2855u : ld == 4 ? 2968u : 5142u,
+                               ld == 1 ? 2384u : ld == 3 ? 2884u : ld == 4 ? 2972u : 5146u,
+                               ld == 1 ? 2386u : ld == 3 ? 2913u : ld == 4 ? 2976u : 5150u};
+            size_t nw = nb / 4;
+            for (size_t i = 5; i < nw;) {
+                uint32_t ln = w[i] >> 16, op = w[i] & 0xffffu;
+                if (!ln || ln > nw - i) break;
+                if (op == 62u && ln == 3u) {
+                    if (ld != 2 && w[i+1] == 5155u) w[i+2] = rep[0];
+                    else if (ld != 2 && w[i+1] == 5157u) w[i+2] = rep[1];
+                    else if (ld != 2 && w[i+1] == 5159u) w[i+2] = rep[2];
+                    else if (w[i+1] == 5521u) w[i+2] = rep[0];
+                    else if (w[i+1] == 5523u) w[i+2] = rep[1];
+                    else if (w[i+1] == 5525u) w[i+2] = rep[2];
+                }
+                i += ln;
+            }
+            VLOG("[diag] light_diag=%d patched 73f1192ee209ab42", ld);
+        }
+    }
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nb, .pCode = w};
     VkShaderModule mod = VK_NULL_HANDLE; VkResult r = vk.vkCreateShaderModule(V.dev, &ci, NULL, &mod);
     free(w);

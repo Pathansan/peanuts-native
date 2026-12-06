@@ -450,30 +450,59 @@ void vka_rp_end(void) {
     vka_barrier_stages(g_cb, src, acc, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     // PEANUTS end
     vka_xp_ts(g_cb, 1);
-    if (getenv("PN_PVRC_PEEK_C2") && R.full_w == 1920 && R.full_h == 1080 && R.nci >= 2 && R.cf[1] == 43 && R.cf[2] == 37) {
+    if (getenv("PN_PVRC_PEEK_C2") && R.full_w == 1920 && R.full_h == 1080 && R.nci >= 4 && R.cf[1] == 43 && R.cf[2] == 37) {
         static uint8_t *pptr; static uint64_t pframe; static int pdone;
-        if (!pptr && vka_frame() >= 650) {
+        if (!pptr && vka_frame() >= 850) {
+            VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE;
+            VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 128, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+            if (vk.vkCreateBuffer(V.dev, &bci, NULL, &buf) == VK_SUCCESS) {
+                VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, buf, &mr);
+                VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
+                if (vk.vkAllocateMemory(V.dev, &mai, NULL, &mem) == VK_SUCCESS && vk.vkBindBufferMemory(V.dev, buf, mem, 0) == VK_SUCCESS && vk.vkMapMemory(V.dev, mem, 0, 128, 0, (void **)&pptr) == VK_SUCCESS) {
+                    pframe = vka_frame();
+                    VkBufferImageCopy rg[4] = {
+                        {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {250, 500, 0}, {1, 1, 1}},
+                        {4, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {520, 420, 0}, {1, 1, 1}},
+                        {8, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {960, 800, 0}, {1, 1, 1}},
+                        {12, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {960, 650, 0}, {1, 1, 1}},
+                    };
+                    for (int ci = 0; ci < 4; ci++) {
+                        for (int ri = 0; ri < 4; ri++) rg[ri].bufferOffset = (VkDeviceSize)(ci * 16 + ri * 4);
+                        vk.vkCmdCopyImageToBuffer(g_cb, R.cim[ci]->img, VK_IMAGE_LAYOUT_GENERAL, buf, 4, rg);
+                    }
+                }
+            }
+        } else if (pptr && !pdone && vka_frame() >= pframe + 10) {
+            pdone = 1;
+            for (int ci = 0; ci < 4; ci++) {
+                uint8_t *q = pptr + ci * 16;
+                VLOG("[diag] peek c%d hut=(%u,%u,%u,%u) tree=(%u,%u,%u,%u) sand=(%u,%u,%u,%u) char=(%u,%u,%u,%u)", ci + 1,
+                     q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15]);
+            }
+        }
+    }
+    if (getenv("PN_PVRC_PEEK_C2") && R.full_w == 1920 && R.full_h == 1080 && R.nci >= 1 && R.cf[0] == 122) {
+        static uint8_t *lptr; static uint64_t lframe; static int ldone;
+        if (!lptr && vka_frame() >= 850) {
             VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE;
             VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 64, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
             if (vk.vkCreateBuffer(V.dev, &bci, NULL, &buf) == VK_SUCCESS) {
                 VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, buf, &mr);
                 VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
-                if (vk.vkAllocateMemory(V.dev, &mai, NULL, &mem) == VK_SUCCESS && vk.vkBindBufferMemory(V.dev, buf, mem, 0) == VK_SUCCESS && vk.vkMapMemory(V.dev, mem, 0, 64, 0, (void **)&pptr) == VK_SUCCESS) {
-                    pframe = vka_frame();
-                    VkBufferImageCopy rg[6] = {
+                if (vk.vkAllocateMemory(V.dev, &mai, NULL, &mem) == VK_SUCCESS && vk.vkBindBufferMemory(V.dev, buf, mem, 0) == VK_SUCCESS && vk.vkMapMemory(V.dev, mem, 0, 64, 0, (void **)&lptr) == VK_SUCCESS) {
+                    lframe = vka_frame();
+                    VkBufferImageCopy rg[3] = {
                         {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {250, 500, 0}, {1, 1, 1}},
                         {4, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {520, 420, 0}, {1, 1, 1}},
-                        {8, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {960, 800, 0}, {1, 1, 1}},
+                        {8, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {960, 650, 0}, {1, 1, 1}},
                     };
                     vk.vkCmdCopyImageToBuffer(g_cb, R.cim[0]->img, VK_IMAGE_LAYOUT_GENERAL, buf, 3, rg);
-                    rg[0].bufferOffset = 16; rg[1].bufferOffset = 20; rg[2].bufferOffset = 24;
-                    vk.vkCmdCopyImageToBuffer(g_cb, R.cim[1]->img, VK_IMAGE_LAYOUT_GENERAL, buf, 3, rg);
                 }
             }
-        } else if (pptr && !pdone && vka_frame() >= pframe + 10) {
-            pdone = 1;
-            VLOG("[diag] peek c1 hut=(%u,%u,%u,%u) tree=(%u,%u,%u,%u) sand=(%u,%u,%u,%u)", pptr[0], pptr[1], pptr[2], pptr[3], pptr[4], pptr[5], pptr[6], pptr[7], pptr[8], pptr[9], pptr[10], pptr[11]);
-            VLOG("[diag] peek c2 hut=(%u,%u,%u,%u) tree=(%u,%u,%u,%u) sand=(%u,%u,%u,%u)", pptr[16], pptr[17], pptr[18], pptr[19], pptr[20], pptr[21], pptr[22], pptr[23], pptr[24], pptr[25], pptr[26], pptr[27]);
+        } else if (lptr && !ldone && vka_frame() >= lframe + 10) {
+            ldone = 1;
+            uint32_t *u = (uint32_t *)lptr;
+            VLOG("[diag] peek light_out raw hut=%#x tree=%#x char=%#x", u[0], u[1], u[2]);
         }
     }
     bcrt_flush();        // block-compressed targets drawn through shadows: their blocks back (bcrt_attach)
