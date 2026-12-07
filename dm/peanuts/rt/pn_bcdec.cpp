@@ -132,8 +132,8 @@ static void encode_astc4x4_rgba8(const uint8_t rgba[16 * 4], uint8_t out[16]) {
         }
     }
 
-    // Header: 11-bit mode (0x52 opaque 3-bit R=5, 0x41 alpha 2-bit R=2), 2-bit parts=0, 4-bit CEM (8 or 12).
-    put_bits_le(out, 0, opaque ? 0x52ull : 0x41ull, 11);
+    // Header: 11-bit mode (0x53 opaque 3-bit, 0x42 alpha 2-bit), 2-bit parts=0, 4-bit CEM (8 or 12).
+    put_bits_le(out, 0, opaque ? 0x53ull : 0x42ull, 11);
     put_bits_le(out, 11, 0ull, 2);
     put_bits_le(out, 13, opaque ? 8ull : 12ull, 4);
     for (int c = 0; c < nch; c++) {

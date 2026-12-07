@@ -217,6 +217,9 @@ final class GameSettings {
         picture.add(new Ui.Setting(a, "📼", "CRT filter", v -> crt(a, g, again)).value(CrtFilter.label(CrtFilter.mode(a, id))).chevron(a));   // PEANUTS: CrtFilter
         if (!aspects(prof).isEmpty())   // a profile with a native aspect mod (game.tsv variant rows labelled w:h)
             picture.add(new Ui.Setting(a, "🔳", "Aspect ratio", v -> aspect(a, g, again)).value(aspectLabel(a, id)).chevron(a));
+        picture.add(new Ui.Setting(a, "🧩", "BCn texture transcode", null)
+                .toggle(a, Prefs.gpuBcTranscode(a, id), (b, on) -> Prefs.gpuBcTranscode(a, id, on))
+                .says("GPU RGB (compute shader)", "CPU ASTC / BCn (default)"));
 
         // ---- Speed ----
         Ui.Setting cap = speed.add(track(recRows, Recommend.FPS_CAP, new Ui.Setting(a, "⏱️", "Frame rate cap", v -> cap(a, g, again)).value(capLabel(a, id)).chevron(a)));

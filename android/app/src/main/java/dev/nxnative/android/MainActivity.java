@@ -401,6 +401,9 @@ public final class MainActivity extends Activity {
         perf.addView(drsRow.view);
         lsfgRow = new Ui.Setting(this, "✨", "Frame generation", v -> frameGen()).chevron(this);
         perf.addView(lsfgRow.view);
+        perf.addView(new Ui.Setting(this, "🧩", "BCn texture transcode", null)
+                .toggle(this, Prefs.gpuBcTranscode(this), (b, on) -> Prefs.gpuBcTranscode(this, on))
+                .says("GPU RGB (compute shader)", "CPU ASTC / BCn (default)").view);
         TextView hint = Ui.small(this, "A game's own settings (tap its tile) override these.");
         hint.setPadding(dp(4), 0, dp(4), 0);
         Ui.add(content, hint, 8);

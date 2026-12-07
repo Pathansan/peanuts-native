@@ -601,6 +601,14 @@ final class Prefs {
     /** Game settings › Classic render passes (DM_VK_CLASSIC_RP): VkRenderPasses with imageless framebuffers instead of dynamic rendering. Off by default (a GPU loss on Adreno 830 with Turnip, open) */
     static boolean classicPasses(Context c, String titleId) { return of(c).getBoolean(gameKey("vk_classic_rp", titleId), false); }
     static void classicPasses(Context c, String titleId, boolean on) { of(c).edit().putBoolean(gameKey("vk_classic_rp", titleId), on).commit(); }
+    /** Settings / Game settings › Graphics › BCn texture transcode (DM_VK_BC_TRANSCODE): false = CPU ASTC/BCn (default), true = GPU RGB compute decode. */
+    static boolean gpuBcTranscode(Context c) { return of(c).getBoolean("bc_gpu_transcode", false); }
+    static void gpuBcTranscode(Context c, boolean on) { of(c).edit().putBoolean("bc_gpu_transcode", on).commit(); }
+    static boolean gpuBcTranscode(Context c, String titleId) {
+        String k = gameKey("bc_gpu_transcode", titleId);
+        return of(c).contains(k) ? of(c).getBoolean(k, false) : gpuBcTranscode(c);
+    }
+    static void gpuBcTranscode(Context c, String titleId, boolean on) { of(c).edit().putBoolean(gameKey("bc_gpu_transcode", titleId), on).commit(); }
 
     /**
      * The game's own environment lines (KEY=VALUE, one a line; its Game settings), given to the host after the launcher's settings and env.txt, so they win for
