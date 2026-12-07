@@ -82,12 +82,27 @@ In `DM_VK_GPUPROF=30 DM_VK_GPUPROF_LIST=1`:
 
 ## 5. PowerVR Fork (`dev`) Workflow, Signing & Transcoding Options
 
-- **Branch policy:** All active PowerVR work, commits, and CI APK builds target **`dev`** only (do not push to `main`).
+- **Repo & Branch policy:** Fork repo `Pathansan/peanuts_native_powervr`. All active PowerVR work, commits, and CI APK builds target **`dev`** only (do **not** push to `main`).
 - **CI Caching & Persistent Signing (`.github/workflows/build-apk.yml`, `android/app/build.gradle`):**
-  - `build-apk.yml` triggers on `dev`, caches Gradle, pip, NDK, `ondevice-stage`, and `ccache` (forwarded to CMake via `CMAKE_C_COMPILER_LAUNCHER` / `CMAKE_CXX_COMPILER_LAUNCHER` in `android/app/build.gradle`), and publishes to `dev-latest`.
-  - APKs are signed using the persistent PKCS#12 keystore from GitHub Secrets (`ANDROID_KEYSTORE_B64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASS`) so new `dev` builds install as in-place updates. Never commit tokens, passwords, or keystores.
-- **BCn Transcode & TBDR Optimizations:**
-  - `DM_VK_BC_TRANSCODE` (Graphics menu): `0` = CPU ASTC/BCn default (`dm/peanuts/rt/pn_bcdec.cpp`, persistent 3-worker pool, `0x52`/`0x41` ASTC headers, `BC1_RGB` opaque alpha); `1` = GPU RGB compute decode (`dm/gfx/vk_android/bc_decode.comp` compiled at build time by `bc_decode_spv.py`).
-  - `DM_VK_PVR_FP16` (Performance menu): `0` = Off, `1` = All fragment shaders, `2` = Deferred lighting only (`vka_shader.c`).
-  - `DM_VK_PVR_FF_FIX=2`, `DM_VK_PVR_BC_FIX=1` registered in `vka_auto.h` and settings TSVs.
-  - `rasterizerDiscardEnable` passes (`dm/gfx/vk_android/vka_draw.c`) use `LOAD_OP_DONT_CARE` + `STORE_OP_DONT_CARE`.
+  - `build-apk.yml` triggers on `dev`, caches Gradle, pip, NDK, `ondevice-stage`, and `ccache` (forwarded to CMake via `-DCMAKE_C_COMPILER_LAUNCHER` / `-DCMAKE_CXX_COMPILER_LAUNCHER` in `android/app/build.gradle`), and publishes `nxnative-android-peanuts.apk` to `dev-latest` (~6 min with warm cache).
+  - APKs are signed using the persistent PKCS#12 keystore from GitHub Secrets (`ANDROID_KEYSTORE_B64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASS`) so new `dev` builds install as in-place updates (`adb install -r` onto `dev.nxnative.android.dev`) without needing a new key. Never commit tokens, passwords, or keystores.
+- **BCn Transcode (`DM_VK_BC_TRANSCODE`) & UI Picker:**
+  - Exposed in **Settings → Graphics → Picture** and **Game → Graphics → Picture** (`Prefs.java`, `GameActivity.java`, `MainActivity.java`, `GameSettings.java`, `SettingsSections.java`, `GameAreas.java`, `SettingsHelp.java`, `GameHelp.java`), as well as `docs/env_switches.tsv` / `docs/advanced_settings.tsv`:
+    - `0`: **CPU ASTC / BCn (default)** — `BC7 -> ASTC 4×4` (`0x53`/`0x42` block modes, `dm/peanuts/rt/pn_bcdec.cpp` with persistent `BcWorkerPool` up to 7 workers + calling thread), `BC1_RGB` (`VKA_DEC_BC1_RGB`) alpha forced to `255`.
+    - `1`: **GPU RGB (compute shader)** — decodes missing hardware BC1–BC7 formats on GPU compute (`dm/gfx/vk_android/bc_decode.comp`, compiled at CMake build time via `bc_decode_spv.py`). **Eliminates multi-second CPU streaming freezes** (`frame 390` dropped from `30.1 s` to `<0.65 s`), with zero visual glitches after porting all 14 BC6H modes + bit-reversal from `bc_decoder.cpp`.
+    - `2`: **Hybrid (GPU BC6H + CPU ASTC)** — `BC6H` on GPU compute, `BC7 -> ASTC 4×4` via `upload_mt` (`pn_decode_bc_rows_inline`).
+- **PowerVR Device Capabilities & Verified Findings (`PowerVR D-Series DXT-48-1536 MC1`, `26.1@6967606`):**
+  - **Device facts:** `memory.fdAlias=1` (zero-copy guest alias works), `sparseBinding=1`, `sparseResidencyImage2D=1`, `subgroups=128` (`0x6ff`, quad ops in all stages), `textureCompressionASTC_LDR=1`, `textureCompressionETC2=1`, `textureCompressionBC=0` (BC1–BC5 supported per `vkGetPhysicalDeviceFormatProperties`, BC6H/BC7 missing). Mali-style `DM_VK_MALI_STAGING` / `READBACK_OPT` / `single_lane` workarounds are **not** needed here.
+  - **`DM_VK_PVR_FF_FIX=2`, `DM_VK_PVR_BC_FIX=1`:** Registered in `vka_auto.h` and settings TSVs (`test_auto_defaults.py` passes).
+  - **`DM_VK_PVR_FP16` (Performance menu):** Keep `0` (Off) by default — tested on Arceus (`mode=1` and `mode=2`), caused horizontal/diagonal texture lines across the scene.
+  - **`DM_VK_CHUNK` / `DM_VK_CHUNK_PASS`:** Keep `150` / `150` (`CHUNK=600` / `CHUNK_PASS=0` caused `vkQueueSubmit` to jump to `31.2 ms`/frame).
+  - **`rasterizerDiscardEnable` `DONT_CARE` (`vka_draw.c`):** Transform-feedback passes (`d->rast_discard && !PC.n`) use `LOAD_OP_DONT_CARE` + `STORE_OP_DONT_CARE` in both `rp_obtain` and `VkRenderingInfo`.
+
+---
+
+## 6. Next Steps (Open 1080p Performance Work)
+
+- **Current Arceus village baseline (`1920×1080`, `GPU RGB`):** `GPU_busy` is `55–91 ms` (~15–20 fps) across `142–143` render passes / `~900` draws / `6.5` submits (`26.1 ms` `vkQueueSubmit` driver CPU time, `15.2 ms` `encoder drain`). `ASTC 4×4` (`Hybrid`) measured nearly identical `GPU_busy` (`55.6–91.3 ms`) in the village, proving the village bottleneck is **1080p pass/ALU/tile-spill load**, not `RGBA8` vs `ASTC` texture bandwidth.
+- **Recommended next experiments (without lowering 1080p):**
+  1. **Deferred-begin lookahead in `vka_draw.c` for `LOAD_OP_DONT_CARE` / `STORE_OP_DONT_CARE`:** Skip `LOAD_OP_LOAD` on unblended full-screen overwrites (lighting/post) and set `STORE_OP_DONT_CARE` on transient depth/stencil (`D24S8`) and intermediate color buffers not read later in the submission, cutting DRAM tile round-trips across the 142 passes.
+  2. **Test `DM_VK_CHUNK=150` + `DM_VK_CHUNK_PASS=0`** (only preventing mid-pass splits while keeping early 150-draw submits) and **`DM_VK_ENC=0`** (eliminating the `15.2 ms` `encoder drain` wait).
