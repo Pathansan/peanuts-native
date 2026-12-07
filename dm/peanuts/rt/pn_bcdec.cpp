@@ -151,14 +151,18 @@ static void encode_astc4x4_rgba8(const uint8_t rgba[16 * 4], uint8_t out[16]) {
 
 namespace {
 
-// Persistent 3-worker pool (+ calling thread = 4 threads) to avoid per-upload pthread_create/join overhead.
+// Persistent worker pool (+ calling thread) to avoid per-upload pthread_create/join overhead.
 class BcWorkerPool {
   public:
-    static constexpr uint32_t kWorkers = 3u;
+    static constexpr uint32_t kMaxWorkers = 7u;
     using RowFn = void (*)(void *, uint32_t, uint32_t);
 
     BcWorkerPool() {
-        for (uint32_t t = 0; t < kWorkers; t++) {
+        uint32_t hc = std::thread::hardware_concurrency();
+        num_workers_ = (hc > 1u) ? (hc - 1u) : 3u;
+        if (num_workers_ > kMaxWorkers) num_workers_ = kMaxWorkers;
+        if (num_workers_ < 3u) num_workers_ = 3u;
+        for (uint32_t t = 0; t < num_workers_; t++) {
             workers_[t] = std::thread([this, t] { worker_loop(t); });
         }
     }
@@ -170,7 +174,7 @@ class BcWorkerPool {
             gen_++;
         }
         cv_work_.notify_all();
-        for (uint32_t t = 0; t < kWorkers; t++) {
+        for (uint32_t t = 0; t < num_workers_; t++) {
             if (workers_[t].joinable()) workers_[t].join();
         }
     }
@@ -181,20 +185,20 @@ class BcWorkerPool {
             fn(ctx, 0u, by_n);
             return;
         }
-        constexpr uint32_t nt = kWorkers + 1u;
+        const uint32_t nt = num_workers_ + 1u;
         {
             std::lock_guard<std::mutex> lock(mu_);
             fn_ = fn;
             ctx_ = ctx;
-            for (uint32_t t = 0; t < kWorkers; t++) {
+            for (uint32_t t = 0; t < num_workers_; t++) {
                 ranges_[t][0] = (by_n * t) / nt;
                 ranges_[t][1] = (by_n * (t + 1u)) / nt;
             }
-            active_ = kWorkers;
+            active_ = num_workers_;
             gen_++;
         }
         cv_work_.notify_all();
-        fn(ctx, (by_n * kWorkers) / nt, by_n);
+        fn(ctx, (by_n * num_workers_) / nt, by_n);
         std::unique_lock<std::mutex> lock(mu_);
         cv_done_.wait(lock, [this] { return active_ == 0u; });
     }
@@ -228,11 +232,12 @@ class BcWorkerPool {
     std::condition_variable cv_done_;
     RowFn fn_ = nullptr;
     void *ctx_ = nullptr;
-    uint32_t ranges_[kWorkers][2] = {};
+    uint32_t num_workers_ = 3u;
+    uint32_t ranges_[kMaxWorkers][2] = {};
     uint32_t active_ = 0;
     uint64_t gen_ = 0;
     bool stop_ = false;
-    std::thread workers_[kWorkers];
+    std::thread workers_[kMaxWorkers];
 };
 
 void dispatch_rows(uint32_t bx_n, uint32_t by_n, BcWorkerPool::RowFn fn, void *ctx) {
