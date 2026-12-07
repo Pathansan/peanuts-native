@@ -27,8 +27,9 @@
   2. After that, or after changing a profile's inputs, rebuild that profile's shaders: a full `dmsh_build.py` run stamps its libraries and writes the profile's `c1_full.tsv` and `cb_extent.tsv` (git ignores them), then the Android library ([Build](android/SHADERS.md#build)). Give each game its own output directory.
   3. Rebuild the host and the APK.
 
-  The translator is `dm/gfx/tools/dmsh_xlate_bin`, which matches `dmsh_chain.lock`; a fresh `dotnet publish` does not.
+  `dm/gfx/tools/dmsh_xlate_bin` matches `dmsh_chain.lock`; a fresh `dotnet publish` does not.
 - Checking a change ([06-dev-loop.md](docs/agents/06-dev-loop.md#checking-a-change-for-android)): the unit tests (`make -C dm/host/tests GAME=<id> run`, and `dm/gfx/tests` where the change reaches graphics), the Python tests in `dm/tools/tests` (they include the launcher's JVM tests, `test_android_*.py`), then short phone runs. Phone runs use the test app `dev.nxnative.android` only, never the play app `dev.nxnative.android.play` or the release; never delete or overwrite a save folder ([Saves](android/TESTING.md#saves)); about 20 s of roaming play per run is enough ([Fast test runs](android/TESTING.md#fast-test-runs)); every round includes a run on a Turnip driver through `DM_VK_DRIVER` ([Custom GPU drivers](android/README.md#custom-gpu-drivers)) as well as the system driver; force-stop the test app afterwards. The pull request says what ran, on which driver, and what was not.
-- The Mac and iOS path (Metal host, IPAs) is upstream's; Android work does not need to build or test it.
+- Mac/iOS (Metal, IPAs) is upstream's; Android work skips it.
 - Pull requests bring source only: no binary (`dm/gfx/tools/dmsh_xlate_bin`, `.so`, `.dll`, APK, GPU driver), no `dmsh_chain.lock` or chain header, no edit under `dm/third_party/`, no branch carrying commits the public branch no longer has. Every binary is built here from source; vendored code changes only as a documented version bump. Review with [07-pr-review.md](docs/agents/07-pr-review.md) and `dm/tools/pr_risk.py` before any merge.
-- Commit only when asked, with this checkout's git identity; public commits come only from the publish scripts.
+- Commit only when asked, using this checkout's git identity.
+- **PowerVR fork (`dev`):** Push only to `dev` (never `main`); CI signs `dev-latest` APKs via `ANDROID_KEYSTORE_B64`/`ALIAS`/`PASS` ([powervr-handoff.md](docs/powervr-handoff.md)).

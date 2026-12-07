@@ -77,3 +77,17 @@ In `DM_VK_GPUPROF=30 DM_VK_GPUPROF_LIST=1`:
 - **Verified on Pixel 10 Pro XL (`58181FDCQ0035M`, commits `358637b` + `5a93cf8`):**
   - `DM_VK_TF_BATCH`: collapsed 19 separate `64x64` passes into **1 `64x64` pass** (`0.515–1.511 ms`).
   - `DM_VK_TF_DIRECT`: confirmed `0 ranges copied into the game's buffers so far, direct=1`; on the beach/field scene, `GPU busy p50` dropped to **`20.1–22.2 ms`**, `vkQueueSubmit` driver CPU time dropped to **`4.2–4.3 ms`** (`< 1.3 ms` replay `queue submit`), and frame rate reached **`37.9–39.6 fps`** (`25.3–26.4 ms`).
+
+---
+
+## 5. PowerVR Fork (`dev`) Workflow, Signing & Transcoding Options
+
+- **Branch policy:** All active PowerVR work, commits, and CI APK builds target **`dev`** only (do not push to `main`).
+- **CI Caching & Persistent Signing (`.github/workflows/build-apk.yml`, `android/app/build.gradle`):**
+  - `build-apk.yml` triggers on `dev`, caches Gradle, pip, NDK, `ondevice-stage`, and `ccache` (forwarded to CMake via `CMAKE_C_COMPILER_LAUNCHER` / `CMAKE_CXX_COMPILER_LAUNCHER` in `android/app/build.gradle`), and publishes to `dev-latest`.
+  - APKs are signed using the persistent PKCS#12 keystore from GitHub Secrets (`ANDROID_KEYSTORE_B64`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASS`) so new `dev` builds install as in-place updates. Never commit tokens, passwords, or keystores.
+- **BCn Transcode & TBDR Optimizations:**
+  - `DM_VK_BC_TRANSCODE` (Graphics menu): `0` = CPU ASTC/BCn default (`dm/peanuts/rt/pn_bcdec.cpp`, persistent 3-worker pool, `0x52`/`0x41` ASTC headers, `BC1_RGB` opaque alpha); `1` = GPU RGB compute decode (`dm/gfx/vk_android/bc_decode.comp` compiled at build time by `bc_decode_spv.py`).
+  - `DM_VK_PVR_FP16` (Performance menu): `0` = Off, `1` = All fragment shaders, `2` = Deferred lighting only (`vka_shader.c`).
+  - `DM_VK_PVR_FF_FIX=2`, `DM_VK_PVR_BC_FIX=1` registered in `vka_auto.h` and settings TSVs.
+  - `rasterizerDiscardEnable` passes (`dm/gfx/vk_android/vka_draw.c`) use `LOAD_OP_DONT_CARE` + `STORE_OP_DONT_CARE`.
