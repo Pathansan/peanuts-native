@@ -601,14 +601,21 @@ final class Prefs {
     /** Game settings › Classic render passes (DM_VK_CLASSIC_RP): VkRenderPasses with imageless framebuffers instead of dynamic rendering. Off by default (a GPU loss on Adreno 830 with Turnip, open) */
     static boolean classicPasses(Context c, String titleId) { return of(c).getBoolean(gameKey("vk_classic_rp", titleId), false); }
     static void classicPasses(Context c, String titleId, boolean on) { of(c).edit().putBoolean(gameKey("vk_classic_rp", titleId), on).commit(); }
-    /** Settings / Game settings › Graphics › BCn texture transcode (DM_VK_BC_TRANSCODE): false = CPU ASTC/BCn (default), true = GPU RGB compute decode. */
-    static boolean gpuBcTranscode(Context c) { return of(c).getBoolean("bc_gpu_transcode", false); }
-    static void gpuBcTranscode(Context c, boolean on) { of(c).edit().putBoolean("bc_gpu_transcode", on).commit(); }
-    static boolean gpuBcTranscode(Context c, String titleId) {
-        String k = gameKey("bc_gpu_transcode", titleId);
-        return of(c).contains(k) ? of(c).getBoolean(k, false) : gpuBcTranscode(c);
+    /** Settings / Game settings › Graphics › BCn texture transcode (DM_VK_BC_TRANSCODE): 0 = CPU ASTC/BCn, 1 = GPU RGB, 2 = Hybrid (GPU BC6H + CPU ASTC). */
+    static final String[] BC_TRANSCODE_NAMES = {"CPU ASTC / BCn (default)", "GPU RGB (compute shader)", "Hybrid (GPU BC6H + CPU ASTC)"};
+    static int bcTranscode(Context c) {
+        if (of(c).contains("bc_transcode_mode")) return Math.max(0, Math.min(2, of(c).getInt("bc_transcode_mode", 0)));
+        return of(c).getBoolean("bc_gpu_transcode", false) ? 1 : 0;
     }
-    static void gpuBcTranscode(Context c, String titleId, boolean on) { of(c).edit().putBoolean(gameKey("bc_gpu_transcode", titleId), on).commit(); }
+    static void bcTranscode(Context c, int mode) { of(c).edit().putInt("bc_transcode_mode", mode).commit(); }
+    static int bcTranscode(Context c, String titleId) {
+        String k = gameKey("bc_transcode_mode", titleId);
+        if (of(c).contains(k)) return Math.max(0, Math.min(2, of(c).getInt(k, 0)));
+        String ok = gameKey("bc_gpu_transcode", titleId);
+        if (of(c).contains(ok)) return of(c).getBoolean(ok, false) ? 1 : 0;
+        return bcTranscode(c);
+    }
+    static void bcTranscode(Context c, String titleId, int mode) { of(c).edit().putInt(gameKey("bc_transcode_mode", titleId), mode).commit(); }
 
     /**
      * The game's own environment lines (KEY=VALUE, one a line; its Game settings), given to the host after the launcher's settings and env.txt, so they win for

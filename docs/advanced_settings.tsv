@@ -500,7 +500,7 @@ DM_VK_BAR_KEEP	developer	Diagnostics			text			both
 DM_VK_BAR_NARROW	developer	Graphics			text			both						
 DM_VK_BAR_SCOPED	developer	Graphics			text			both						
 DM_VK_BC_RT	developer	Graphics			text			both						
-DM_VK_BC_TRANSCODE	advanced	Graphics	BCn texture transcode	CPU BCn decoding causes upload stalls or you want GPU RGB decoding on GPUs without hardware BCn	choice	CPU ASTC/BCn=0;GPU RGB=1	CPU ASTC/BCn	both		Settings > BCn texture transcode				
+DM_VK_BC_TRANSCODE	advanced	Graphics	BCn texture transcode	CPU BCn decoding causes upload stalls or you want GPU RGB decoding on GPUs without hardware BCn	choice	CPU ASTC/BCn=0;GPU RGB=1;Hybrid=2	CPU ASTC/BCn	both		Settings > BCn texture transcode				
 DM_VK_BIGIMG_MB	developer	Diagnostics			text			both						
 DM_VK_BIND_LOG	developer	Diagnostics			text			both						
 DM_VK_BISECT	developer	Diagnostics			text			both						

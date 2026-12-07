@@ -329,6 +329,23 @@ void run_pixel_rows(void *p, uint32_t y0, uint32_t y1) {
 
 } // namespace
 
+extern "C" void pn_decode_bc_rows_inline(int dec, const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h) {
+    if (!dst || !w || !h) return;
+    if (dec == 6) { std::memset(dst, 0, (size_t)w * h * 8u); return; }
+    if (!src) return;
+    const uint32_t bx_n = (w + 3u) / 4u;
+    const uint32_t by_n = (h + 3u) / 4u;
+    if (dec == 7) {
+        AstcJob job{src, dst, bx_n};
+        run_astc_rows(&job, 0u, by_n);
+        return;
+    }
+    const size_t gbpb = (dec == 8 || dec == 11 || dec == 12 || dec == 15) ? 8u : 16u;
+    const size_t out_bpp = (dec == 11 || dec == 12) ? 1u : (dec == 13 || dec == 14) ? 2u : (dec == 2 || dec == 3) ? 8u : 4u;
+    PixelJob job{dec, src, dst, w, h, bx_n, gbpb, out_bpp, (size_t)w * out_bpp};
+    run_pixel_rows(&job, 0u, by_n);
+}
+
 extern "C" void pn_decode_bc_rows(int dec, const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h) {
     if (!dst || !w || !h) return;
     if (dec == 6) { std::memset(dst, 0, (size_t)w * h * 8u); return; }

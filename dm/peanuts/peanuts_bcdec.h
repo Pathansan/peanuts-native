@@ -7,11 +7,17 @@
 
 #ifndef __ANDROID__
 #pragma weak pn_decode_bc_rows
+#pragma weak pn_decode_bc_rows_inline
 #endif
 void pn_decode_bc_rows(int dec, const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h);
+void pn_decode_bc_rows_inline(int dec, const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h);
+
+static inline int pn_bc_transcode_mode(void) {
+    return VKA_ENV("DM_VK_BC_TRANSCODE", 0);
+}
 
 static inline int pn_bc_gpu_mode(void) {
-    return VKA_ENV("DM_VK_BC_TRANSCODE", 0) == 1;
+    return pn_bc_transcode_mode() == 1;
 }
 
 static inline int pn_bc_gbpb(uint8_t dec, int bpb) {
@@ -19,8 +25,9 @@ static inline int pn_bc_gbpb(uint8_t dec, int bpb) {
 }
 
 static inline void pn_bc_fmt_fallback(int nf, int astc_ok, int sw_missing, VkFormat *vk_fmt, int *bpb, int *bw, int *bh, uint8_t *dec) {
-    int gpu_rgb = pn_bc_gpu_mode();
-    if (!pn_decode_bc_rows && !gpu_rgb) return;
+    int mode = pn_bc_transcode_mode();
+    int gpu_rgb = (mode == 1);
+    if (!pn_decode_bc_rows && mode == 0) return;
     if (nf == 0x4d || nf == 0x4e) {
         const char *a = getenv("PN_PVRC_BC7_ASTC");
         int use_astc = !gpu_rgb && astc_ok && (!a || atoi(a) != 0);
@@ -47,7 +54,7 @@ static inline void pn_bc_fmt_fallback(int nf, int astc_ok, int sw_missing, VkFor
             const char *a = getenv("PN_PVRC_BC7_ASTC");
             const char *m = getenv("PN_PVRC_BC6H_MODE");
             VLOG("BCn transcode fallback active (mode=%s, BC7=%s, BC6H=%s)",
-                 gpu_rgb ? "gpu_rgb" : "cpu_astc",
+                 mode == 1 ? "gpu_rgb" : mode == 2 ? "hybrid" : "cpu_astc",
                  (!gpu_rgb && astc_ok && (!a || atoi(a) != 0)) ? "astc4x4" : "rgba8",
                  m ? m : "rgba16f");
         }
