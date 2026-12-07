@@ -32,6 +32,12 @@
 #include "vka_raw32.h"   // PEANUTS: profile image_raw32 (id_view)
 #include "vka_sparse_plain.h"   // PEANUTS: profile sparse_plain_all (storage_mode, mirror_mip_storage, vka_tex_mirror_mip)
 #include "vka_block_linear_spv.h"   // PEANUTS: the block-linear write-back shader (block_linear.comp)
+#if defined(__has_include) && __has_include("vka_bc_decode_spv.h")
+#include "vka_bc_decode_spv.h"      // PEANUTS: GPU BC1-BC7 decode shader (bc_decode.comp)
+#endif
+#ifndef PN_HAS_BC_GPU_SPV
+#define PN_HAS_BC_GPU_SPV 0
+#endif
 #include "../nvn/nvn_tex.h"
 
 __attribute__((weak)) int dm_codec_is_video_mem(const void *mem, uint64_t size, uint32_t *stride) { (void)mem; (void)size; (void)stride; return 0; }
@@ -41,6 +47,79 @@ __attribute__((weak)) uint64_t dm_codec_video_writes(void) { return 0; }
 __attribute__((weak)) int dm_movie_playing(void) { return 0; }
 #include "../../peanuts/peanuts_bcdec.h"   // PEANUTS: software BC6H/BC7 decode helpers
 uint64_t vka_frame(void);
+
+static VkPipeline g_bc_gpu_pipe;
+static VkPipelineLayout g_bc_gpu_layout;
+static int bc_gpu_pipeline(void) {
+#if PN_HAS_BC_GPU_SPV
+    static int attempted;
+    if (attempted) return g_bc_gpu_pipe != VK_NULL_HANDLE;
+    attempted = 1;
+    if (!vk.vkCmdPushDescriptorSetKHR) return 0;
+    VkDescriptorSetLayoutBinding bindings[2] = {
+        {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+    };
+    VkDescriptorSetLayoutCreateInfo di = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR,
+        .bindingCount = 2, .pBindings = bindings};
+    VkDescriptorSetLayout set;
+    if (vk.vkCreateDescriptorSetLayout(V.dev, &di, NULL, &set)) return 0;
+    VkPushConstantRange push = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 9 * sizeof(uint32_t)};
+    VkPipelineLayoutCreateInfo li = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 1, .pSetLayouts = &set, .pushConstantRangeCount = 1, .pPushConstantRanges = &push};
+    VkResult rc = vk.vkCreatePipelineLayout(V.dev, &li, NULL, &g_bc_gpu_layout);
+    vk.vkDestroyDescriptorSetLayout(V.dev, set, NULL);
+    if (rc) return 0;
+    VkShaderModuleCreateInfo si = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = sizeof SPV_BC_DECODE, .pCode = SPV_BC_DECODE};
+    VkShaderModule module;
+    rc = vk.vkCreateShaderModule(V.dev, &si, NULL, &module);
+    if (rc) {
+        vk.vkDestroyPipelineLayout(V.dev, g_bc_gpu_layout, NULL);
+        g_bc_gpu_layout = VK_NULL_HANDLE;
+        return 0;
+    }
+    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                  .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main"},
+        .layout = g_bc_gpu_layout};
+    rc = vk.vkCreateComputePipelines(V.dev, VK_NULL_HANDLE, 1, &ci, NULL, &g_bc_gpu_pipe);
+    vk.vkDestroyShaderModule(V.dev, module, NULL);
+    if (rc) {
+        g_bc_gpu_pipe = VK_NULL_HANDLE;
+        vk.vkDestroyPipelineLayout(V.dev, g_bc_gpu_layout, NULL);
+        g_bc_gpu_layout = VK_NULL_HANDLE;
+    }
+    return rc == VK_SUCCESS;
+#else
+    return 0;
+#endif
+}
+static int bc_gpu_can(uint8_t dec, size_t gsz, size_t sz) {
+    return dec && dec != VKA_DEC_BC7_ASTC && dec != VKA_DEC_BC6H_ZERO && pn_bc_gpu_mode()
+        && gsz <= V.props.limits.maxStorageBufferRange && sz <= V.props.limits.maxStorageBufferRange
+        && bc_gpu_pipeline();
+}
+static size_t bc_gpu_align(void) {
+    VkDeviceSize a = V.props.limits.minStorageBufferOffsetAlignment;
+    return a > 16 ? (size_t)a : 16;
+}
+static void bc_gpu_record(VkCommandBuffer cb, uint8_t dec, const vka_span *src, size_t src_sz, const vka_span *dst, size_t dst_sz,
+                          uint32_t w, uint32_t h, uint32_t z, uint32_t bx, uint32_t by, uint32_t hw, size_t gslice_b, size_t hslice_b) {
+    VkDescriptorBufferInfo bi[2] = {{src->buf, src->off, src_sz}, {dst->buf, dst->off, dst_sz}};
+    VkWriteDescriptorSet writes[2] = {
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[0]},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[1]},
+    };
+    uint32_t pc[9] = {dec, w, h, z, bx, by, hw, (uint32_t)(gslice_b / 4u), (uint32_t)(hslice_b / 4u)};
+    vk.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_bc_gpu_pipe);
+    vk.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_bc_gpu_layout, 0, 2, writes);
+    vk.vkCmdPushConstants(cb, g_bc_gpu_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+    vk.vkCmdDispatch(cb, (bx + 7u) / 8u, (by + 7u) / 8u, z);
+    VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
+    vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+}
 
 // ---------- Formats ----------
 typedef struct { VkFormat vk; uint8_t kind, srgb; } fmt_ent;
@@ -1488,10 +1567,14 @@ static void upload_sparse_parts(vka_img *im, VkCommandBuffer cb, uint64_t gen, u
                 uint32_t py0 = y0 * gbh, py1 = y1 * gbh > h ? h : y1 * gbh, ph = py1 - py0;
                 uint32_t dz = is3d ? (im->depth >> i ? im->depth >> i : 1) : 1;
                 int px_out = f->dec && f->bw == 1;
+                int use_gpu = bc_gpu_can(f->dec, (size_t)(y1 - y0) * pitch * dz, 0);
+                uint32_t hw = (use_gpu && px_out && (f->bpb == 1 || f->bpb == 2)) ? ((w + 3u) & ~3u) : w;
                 size_t gsz = (size_t)(y1 - y0) * pitch * dz;
-                size_t sz = px_out ? (size_t)w * ph * dz * f->bpb : gsz;
+                size_t hslice = (size_t)hw * ph * f->bpb;
+                size_t sz = px_out ? hslice * dz : gsz;
+                use_gpu = use_gpu && bc_gpu_can(f->dec, gsz, sz);
                 if (st == 1 && !is3d && zero_rows(im, cb, i, ly, w, h, bx, pitch, y0, y1)) { zeroed += sz; continue; }
-                vka_span s; if (!vka_scratch(sz, 16, &s)) { VRED("sparse texture serial %llu: no scratch memory for level %u layer %u (%zu bytes)", (unsigned long long)im->serial, lv, ly, sz); goto out; }
+                vka_span s; if (!vka_scratch(sz, use_gpu ? bc_gpu_align() : 16, &s)) { VRED("sparse texture serial %llu: no scratch memory for level %u layer %u (%zu bytes)", (unsigned long long)im->serial, lv, ly, sz); goto out; }
                 if (st == 1) { if (is_astc(f->vk)) for (size_t q = 0; q + 16 <= sz; q += 16) memcpy(s.ptr + q, k_astc_zero, 16); else memset(s.ptr, 0, sz); zeroed += sz; }
                 else {
                     uint64_t so = off + BAND_OFF(k), sl = band_bytes ? BAND_OFF(k1) - BAND_OFF(k) : len;
@@ -1499,16 +1582,19 @@ static void upload_sparse_parts(vka_img *im, VkCommandBuffer cb, uint64_t gen, u
                     if (sl > cap) { free(part); cap = sl; if (!(part = malloc(cap))) { VRED("sparse texture serial %llu: copy of %llu bytes not allocated", (unsigned long long)im->serial, (unsigned long long)sl); goto out; } }
                     mapped += sl - nvn_sparse_copy(im->vpool, part, mem + so, sl);
                     if (is_astc(f->vk)) astc_zero_blocks(part, sl);
-                    uint8_t *dst = f->dec ? pn_bc_ensure(&gtmp, &gtmp_cap, gsz) : s.ptr;
+                    vka_span src_s = {0};
+                    if (use_gpu && !vka_scratch(gsz, bc_gpu_align(), &src_s)) use_gpu = 0;
+                    uint8_t *dst = use_gpu ? src_s.ptr : (f->dec ? pn_bc_ensure(&gtmp, &gtmp_cap, gsz) : s.ptr);
                     if (!dst) { VRED("sparse texture serial %llu: decode buffer of %zu bytes not allocated", (unsigned long long)im->serial, gsz); goto out; }
                     // the deswizzler reads level lv of layer ly at its offset in the whole storage, and writes row y at y * pitch: part holds just this run's bytes
                     if (nvn_deswizzle_rows(d, lv, ly, (const uint8_t *)((uintptr_t)part - (uintptr_t)so), dst - (size_t)y0 * pitch, pitch, y0, y1)) {
                         VRED_ONCE("texture serial %llu format %#x target %d: no CPU deswizzle", (unsigned long long)im->serial, d->format, d->target); goto out; }
-                    if (f->dec) pn_bc_decode_slices(f->dec, gtmp, s.ptr, (size_t)(y1 - y0) * pitch, px_out ? (size_t)w * ph * f->bpb : (size_t)(y1 - y0) * pitch, w, ph, dz);
+                    if (use_gpu) bc_gpu_record(cb, f->dec, &src_s, gsz, &s, sz, w, ph, dz, bx, y1 - y0, hw, (size_t)(y1 - y0) * pitch, hslice);
+                    else if (f->dec) pn_bc_decode_slices(f->dec, gtmp, s.ptr, (size_t)(y1 - y0) * pitch, px_out ? hslice : (size_t)(y1 - y0) * pitch, w, ph, dz);
                     up += sz;
                 }
-                VkBufferImageCopy c = {s.off, px_out ? w : bx * f->bw, px_out ? ph : (y1 - y0) * f->bh, {im->aspect, i, ly, 1}, {0, (int32_t)py0, 0}, {w, ph, dz}};
-                if (rt) copy_bound(im, cb, &s, i, ly, w, h, px_out ? (size_t)w * f->bpb : pitch, px_out ? band_rows * gbh : band_rows, k, k1, px_out ? py0 : y0);   // only the bound tiles (an unbound one takes no write)
+                VkBufferImageCopy c = {s.off, px_out ? hw : bx * f->bw, px_out ? ph : (y1 - y0) * f->bh, {im->aspect, i, ly, 1}, {0, (int32_t)py0, 0}, {w, ph, dz}};
+                if (rt) copy_bound(im, cb, &s, i, ly, w, h, px_out ? (size_t)hw * f->bpb : pitch, px_out ? band_rows * gbh : band_rows, k, k1, px_out ? py0 : y0);   // only the bound tiles (an unbound one takes no write)
                 else vk.vkCmdCopyBufferToImage(cb, s.buf, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
                 cb = vka_up_point(cb);
             }
@@ -2729,14 +2815,20 @@ static void upload_(vka_img *im, const tex_t *t, VkCommandBuffer cb, uint64_t *n
         uint32_t bx = (w + gbw - 1) / gbw, by = (h + gbh - 1) / gbh;
         int px_out = f->dec && f->bw == 1;
         size_t gpitch = (size_t)bx * gbpb, gpiece = gpitch * by * z;
-        size_t hpitch = px_out ? (size_t)w * f->bpb : gpitch, piece = px_out ? hpitch * h * z : gpiece;
+        int use_gpu = bc_gpu_can(f->dec, gpiece, 0);
+        uint32_t hw = (use_gpu && px_out && (f->bpb == 1 || f->bpb == 2)) ? ((w + 3u) & ~3u) : w;
+        size_t hpitch = px_out ? (size_t)hw * f->bpb : gpitch, piece = px_out ? hpitch * h * z : gpiece;
+        use_gpu = use_gpu && bc_gpu_can(f->dec, gpiece, piece);
         for (uint32_t ly = 0; ly < (linear ? 1 : im->layers); ly++) {
-            vka_span s; if (!vka_scratch(piece, 16, &s)) { free(part); return; }
-            uint8_t *dst = f->dec ? pn_bc_ensure(&part, &part_cap, gpiece) : s.ptr;
+            vka_span s; if (!vka_scratch(piece, use_gpu ? bc_gpu_align() : 16, &s)) { free(part); return; }
+            vka_span src_s = {0};
+            int row_gpu = use_gpu && vka_scratch(gpiece, bc_gpu_align(), &src_s);
+            uint8_t *dst = row_gpu ? src_s.ptr : (f->dec ? pn_bc_ensure(&part, &part_cap, gpiece) : s.ptr);
             if (!dst) return;
             if (linear) { size_t st = im->d.stride ? im->d.stride : d->stride ? d->stride : gpitch; for (uint32_t y = 0; y < by; y++) memcpy(dst + y * gpitch, src + y * st, gpitch); }
             else if (nvn_deswizzle(d, lv + im->base, ly, src, dst, gpitch)) { VRED_ONCE("texture serial %llu format %#x target %d: no CPU deswizzle", (unsigned long long)t->serial, d->format, d->target); free(part); return; }   // (image level lv is texture level lv + base: a soft texture's; a sparse pool's go above)
-            if (f->dec) pn_bc_decode_slices(f->dec, dst, s.ptr, gpitch * by, px_out ? hpitch * h : gpitch * by, w, h, z);
+            if (row_gpu) bc_gpu_record(cb, f->dec, &src_s, gpiece, &s, piece, w, h, z, bx, by, hw, gpitch * by, hpitch * h);
+            else if (f->dec) pn_bc_decode_slices(f->dec, dst, s.ptr, gpitch * by, px_out ? hpitch * h : gpitch * by, w, h, z);
             if (d->format >= 0x79 && d->format <= 0x94 && vka_nan_on()) {   // DM_VK_NANSCAN: all-zero blocks of ASTC textures (an all-zero ASTC block is an error block)
                 uint64_t zb = 0, nb = piece / 16; for (uint64_t k = 0; k < nb; k++) if (!mem_any(s.ptr + 16 * k, 16)) zb++;
                 const char *dm = getenv("DM_VK_NANSCAN_DUMP"); static _Atomic int nd;   // <format>x<w>: level 0 of such textures written to DM_TEMP (diagnostic, at most 64)
@@ -2746,7 +2838,7 @@ static void upload_(vka_img *im, const tex_t *t, VkCommandBuffer cb, uint64_t *n
                 }
                 static _Atomic int nz; if (zb && atomic_fetch_add(&nz, 1) < 64) VLOG("NaN scan: upload of serial %llu format %#x level %u layer %u: %llu of %llu blocks all zero (storage %p)", (unsigned long long)t->serial, d->format, lv, ly, (unsigned long long)zb, (unsigned long long)nb, (const void *)t->mem);
             }
-            VkBufferImageCopy c = {s.off, px_out ? w : bx * f->bw, px_out ? h : by * f->bh, {im->aspect, lv, ly, 1}, {0, 0, 0}, {w, h, z}};
+            VkBufferImageCopy c = {s.off, px_out ? hw : bx * f->bw, px_out ? h : by * f->bh, {im->aspect, lv, ly, 1}, {0, 0, 0}, {w, h, z}};
             vk.vkCmdCopyBufferToImage(cb, s.buf, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
             bytes += piece;
             if (!(cb = vka_up_point(cb))) { free(part); *nbytes = bytes; return; }

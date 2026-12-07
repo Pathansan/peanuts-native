@@ -286,7 +286,8 @@ enum {
     VKA_DEC_BC4_U = 11,
     VKA_DEC_BC4_S = 12,
     VKA_DEC_BC5_U = 13,
-    VKA_DEC_BC5_S = 14
+    VKA_DEC_BC5_S = 14,
+    VKA_DEC_BC1_RGB = 15
 };
 int vka_fmt_of(int nvn_format, vka_fmt *f);         // 0 = no Vulkan format (logged once per format)
 // An image's memory (vka_imgmem.c): space in a shared block (blk, at off, units of 256 bytes) or a dedicated allocation (blk NULL, off 0); size = its memory requirements' size

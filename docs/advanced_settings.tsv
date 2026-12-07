@@ -500,6 +500,7 @@ DM_VK_BAR_KEEP	developer	Diagnostics			text			both
 DM_VK_BAR_NARROW	developer	Graphics			text			both						
 DM_VK_BAR_SCOPED	developer	Graphics			text			both						
 DM_VK_BC_RT	developer	Graphics			text			both						
+DM_VK_BC_TRANSCODE	advanced	Performance	BCn texture transcode	CPU BCn decoding causes upload stalls or you want GPU RGB decoding on GPUs without hardware BCn	choice	CPU ASTC/BCn=0;GPU RGB=1	CPU ASTC/BCn	both						
 DM_VK_BIGIMG_MB	developer	Diagnostics			text			both						
 DM_VK_BIND_LOG	developer	Diagnostics			text			both						
 DM_VK_BISECT	developer	Diagnostics			text			both						
@@ -736,6 +737,8 @@ DM_VK_PSO_SLOTS	developer	Performance			text		1 with Turnip, 4 with other driver
 DM_VK_PUSH_DEDUP	developer	Graphics			text			both						
 DM_VK_PUSH_DELTA	developer	Diagnostics			text		1 on Turnip and Qualcomm, 0 on other drivers	both						
 DM_VK_PUSH_DESC	developer	Diagnostics			text		Per profile: 0 (off) with Qualcomm's driver before 512.800 when the game profile asks for it, 1 (on) otherwise	both						
+DM_VK_PVR_BC_FIX	developer	Graphics			text		1 with PowerVR's driver, 0 elsewhere	both						
+DM_VK_PVR_FF_FIX	developer	Graphics			text		2 with PowerVR's driver, 0 elsewhere	both						
 DM_VK_QS_TRACE	developer	Diagnostics			text			both						
 DM_VK_QUAD_SHFL	developer	Graphics			text		1 with Turnip, 0 with other drivers	both						
 DM_VK_RANGE_WATCH	developer	Diagnostics			text			both						

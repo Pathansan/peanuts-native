@@ -1,0 +1,667 @@
+#version 450
+// PEANUTS: GPU RGB/RGBA compute decoder for BC1-BC7 (used when DM_VK_BC_TRANSCODE=1).
+// Each invocation decodes one 4x4 block at (bx, by, bz) from packed BCn blocks in Src
+// to linear pixels in Dst (RGBA8, R8, RG8, or RGBA16F).
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { uint data[]; } src;
+layout(std430, set = 0, binding = 1) writeonly buffer DstBuf { uint data[]; } dst;
+
+layout(push_constant) uniform PC {
+    uint dec;
+    uint w;
+    uint h;
+    uint z;
+    uint bx_n;
+    uint by_n;
+    uint hw;
+    uint gslice;
+    uint hslice;
+} pc;
+
+// Extract nbits (1..32) from 128-bit block b[4] starting at bit_pos.
+uint get_bits(uvec4 b, inout uint bit_pos, uint nbits) {
+    uint w0 = bit_pos >> 5;
+    uint sh = bit_pos & 31u;
+    uint v = b[w0] >> sh;
+    if (sh + nbits > 32u && w0 < 3u) {
+        v |= b[w0 + 1u] << (32u - sh);
+    }
+    bit_pos += nbits;
+    return nbits == 32u ? v : (v & ((1u << nbits) - 1u));
+}
+
+uint get_bits_at(uvec4 b, uint bit_pos, uint nbits) {
+    uint p = bit_pos;
+    return get_bits(b, p, nbits);
+}
+
+int sign_extend(uint v, uint bits) {
+    uint shift = 32u - bits;
+    return int(v << shift) >> int(shift);
+}
+
+uint pack_rgba8(uvec4 c) {
+    return (c.r & 0xFFu) | ((c.g & 0xFFu) << 8) | ((c.b & 0xFFu) << 16) | ((c.a & 0xFFu) << 24);
+}
+
+void write_rgba8(uint px, uint py, uint bz, uint packed) {
+    dst.data[bz * pc.hslice + py * pc.hw + px] = packed;
+}
+
+void write_rgba16f(uint px, uint py, uint bz, uvec4 h4) {
+    uint base = bz * pc.hslice + (py * pc.hw + px) * 2u;
+    dst.data[base] = (h4.x & 0xFFFFu) | ((h4.y & 0xFFFFu) << 16);
+    dst.data[base + 1u] = (h4.z & 0xFFFFu) | ((h4.w & 0xFFFFu) << 16);
+}
+
+uint half_to_u8(uint h) {
+    if ((h & 0x8000u) != 0u) return 0u;
+    uint exp = (h >> 10) & 0x1Fu;
+    uint mant = h & 0x3FFu;
+    if (exp == 31u) return mant != 0u ? 0u : 255u;
+    float f;
+    if (exp == 0u) {
+        f = float(mant) / (1024.0 * 16384.0);
+    } else {
+        uint f32 = ((exp + 112u) << 23) | (mant << 13);
+        f = uintBitsToFloat(f32);
+    }
+    return uint(clamp(f * 255.0 + 0.5, 0.0, 255.0));
+}
+
+uvec3 rgb565(uint c) {
+    uint r = ((c >> 11) & 0x1Fu);
+    uint g = ((c >> 5) & 0x3Fu);
+    uint b = (c & 0x1Fu);
+    return uvec3((r << 3) | (r >> 2), (g << 2) | (g >> 4), (b << 3) | (b >> 2));
+}
+
+void decode_bc1(uint w0, uint w1, uint px, uint py, uint bz, bool force_opaque, bool has_sep_alpha, uint a0_w, uint a1_w) {
+    uint c0 = w0 & 0xFFFFu;
+    uint c1 = w0 >> 16;
+    uvec3 pal[4];
+    uvec4 a_pal = uvec4(255u);
+    pal[0] = rgb565(c0);
+    pal[1] = rgb565(c1);
+    if (has_sep_alpha || c0 > c1) {
+        pal[2] = (pal[0] * 2u + pal[1]) / 3u;
+        pal[3] = (pal[1] * 2u + pal[0]) / 3u;
+    } else {
+        pal[2] = (pal[0] + pal[1]) >> 1;
+        pal[3] = uvec3(0u);
+        if (!force_opaque) a_pal.w = 0u;
+    }
+    uint bc3_a[8];
+    if (pc.dec == 10u) {
+        uint a0 = a0_w & 0xFFu;
+        uint a1 = (a0_w >> 8) & 0xFFu;
+        bc3_a[0] = a0; bc3_a[1] = a1;
+        if (a0 > a1) {
+            for (uint i = 0u; i < 6u; i++) bc3_a[2u + i] = ((6u - i) * a0 + (1u + i) * a1) / 7u;
+        } else {
+            for (uint i = 0u; i < 4u; i++) bc3_a[2u + i] = ((4u - i) * a0 + (1u + i) * a1) / 5u;
+            bc3_a[6] = 0u; bc3_a[7] = 255u;
+        }
+    }
+    for (uint y = 0u; y < 4u && py + y < pc.h; y++) {
+        for (uint x = 0u; x < 4u && px + x < pc.w; x++) {
+            uint i = y * 4u + x;
+            uint idx = (w1 >> (i * 2u)) & 3u;
+            uint a = 255u;
+            if (pc.dec == 9u) {
+                uint aw = (i < 8u) ? a0_w : a1_w;
+                uint ash = (i & 7u) * 4u;
+                uint a4 = (aw >> ash) & 0xFu;
+                a = (a4 << 4) | a4;
+            } else if (pc.dec == 10u) {
+                uint ab = 16u + i * 3u;
+                uint aw = (ab < 32u) ? (a0_w >> ab) : (a1_w >> (ab - 32u));
+                if (ab < 32u && ab + 3u > 32u) aw |= a1_w << (32u - ab);
+                a = bc3_a[aw & 7u];
+            } else if (!has_sep_alpha) {
+                a = a_pal[idx];
+            }
+            write_rgba8(px + x, py + y, bz, pack_rgba8(uvec4(pal[idx], a)));
+        }
+    }
+}
+
+uint decode_bc4_chan(uint w0, uint w1, bool is_signed, uint idx) {
+    int pal[8];
+    if (is_signed) {
+        int a0 = sign_extend(w0 & 0xFFu, 8);
+        int a1 = sign_extend((w0 >> 8) & 0xFFu, 8);
+        pal[0] = a0; pal[1] = a1;
+        if (a0 > a1) {
+            for (int i = 0; i < 6; i++) pal[2 + i] = ((6 - i) * a0 + (1 + i) * a1) / 7;
+        } else {
+            for (int i = 0; i < 4; i++) pal[2 + i] = ((4 - i) * a0 + (1 + i) * a1) / 5;
+            pal[6] = -128; pal[7] = 127;
+        }
+    } else {
+        int a0 = int(w0 & 0xFFu);
+        int a1 = int((w0 >> 8) & 0xFFu);
+        pal[0] = a0; pal[1] = a1;
+        if (a0 > a1) {
+            for (int i = 0; i < 6; i++) pal[2 + i] = ((6 - i) * a0 + (1 + i) * a1) / 7;
+        } else {
+            for (int i = 0; i < 4; i++) pal[2 + i] = ((4 - i) * a0 + (1 + i) * a1) / 5;
+            pal[6] = 0; pal[7] = 255;
+        }
+    }
+    uint ab = 16u + idx * 3u;
+    uint aw = (ab < 32u) ? (w0 >> ab) : (w1 >> (ab - 32u));
+    if (ab < 32u && ab + 3u > 32u) aw |= w1 << (32u - ab);
+    return uint(pal[aw & 7u]) & 0xFFu;
+}
+
+// --- BC7 tables & decoder ---
+const uint kBc7ModeMask[8] = uint[8](
+    0x11111111u, // dummy
+    0u, 0u, 0u, 0u, 0u, 0u, 0u
+);
+
+// 64x 2-subset partitions packed as 16x 1-bit values (bits 0..15)
+const uint kPart2[64] = uint[64](
+    0xCCCCu, 0x8888u, 0xEEEEu, 0xECC8u, 0xC880u, 0xFEECu, 0xFEC8u, 0xEC80u,
+    0xC800u, 0xFFECu, 0xFE80u, 0xE800u, 0xFFE8u, 0xFF00u, 0xFFF0u, 0xF000u,
+    0xF710u, 0x008Eu, 0x7100u, 0x08CEu, 0x008Cu, 0x7310u, 0x3100u, 0x8CCEu,
+    0x088Cu, 0x3110u, 0x6666u, 0x366Cu, 0x17E8u, 0x0FF0u, 0x718Eu, 0x399Cu,
+    0xAAAAu, 0xF0F0u, 0x5A5Au, 0x33CCu, 0x3C3Cu, 0x55AAu, 0x9696u, 0xA55Au,
+    0x73CEu, 0x13C8u, 0x324Cu, 0x3BDCu, 0x6996u, 0xC33Cu, 0x9966u, 0x0660u,
+    0x0272u, 0x04E4u, 0x4E40u, 0x2720u, 0xC936u, 0x936Cu, 0x39C6u, 0x639Cu,
+    0x9336u, 0x9CC6u, 0x817Eu, 0xE718u, 0xCCF0u, 0x0FCCu, 0x7744u, 0xEE22u
+);
+
+// 64x 3-subset partitions packed as 16x 2-bit values
+const uint kPart3[64] = uint[64](
+    0xAA685050u, 0x6A5A5040u, 0x5A5A4200u, 0x5450A0A8u, 0xA5A50000u, 0xA0A05050u, 0x5555A0A0u, 0x5A5A5050u,
+    0xAA550000u, 0xAA555500u, 0xAAAA5500u, 0x90909090u, 0x94949494u, 0xA4A4A4A4u, 0xA9A59450u, 0x2A0A4250u,
+    0xA5945040u, 0x0A425054u, 0xA5A5A500u, 0x55A0A0A0u, 0xA8A85454u, 0x6A6A4040u, 0xA4A45000u, 0x1A1A0500u,
+    0x0050A4A4u, 0xAAA59090u, 0x14696914u, 0x69691400u, 0xA08585A0u, 0xAA821414u, 0x50A4A450u, 0x6A5A0200u,
+    0xA9A58000u, 0x5090A0A8u, 0xA8A09050u, 0x24242424u, 0x00AA5500u, 0x24924924u, 0x24499224u, 0x50A50A50u,
+    0x500AA550u, 0xAAAA4444u, 0x66660000u, 0xA5A0A5A0u, 0x50A050A0u, 0x69286928u, 0x44AAAA44u, 0x66666600u,
+    0xAA444444u, 0x54A854A8u, 0x95809580u, 0x96969600u, 0xA85454A8u, 0x80959580u, 0xAA141414u, 0x96960000u,
+    0xAAAA1414u, 0xA05050A0u, 0xA0A5A5A0u, 0x96000000u, 0x40804080u, 0xA9A8A9A8u, 0xAAAAAA44u, 0x2A4A5254u
+);
+
+const uint kAnchor2[64] = uint[64](
+    15u,15u,15u,15u,15u,15u,15u,15u, 15u,15u,15u,15u,15u,15u,15u,15u,
+    15u, 2u, 8u, 2u, 2u, 8u, 8u,15u,  2u, 8u, 2u, 2u, 8u, 8u, 2u, 2u,
+    15u,15u, 6u, 8u, 2u, 8u,15u,15u,  2u, 8u, 2u, 2u, 2u,15u,15u, 6u,
+     6u, 2u, 6u, 8u,15u,15u, 2u, 2u, 15u,15u,15u,15u,15u, 2u, 2u,15u
+);
+const uint kAnchor3a[64] = uint[64](
+     3u, 3u,15u,15u, 8u, 3u,15u,15u,  8u, 8u, 6u, 6u, 6u, 5u, 3u, 3u,
+     3u, 3u, 8u,15u, 3u, 3u, 6u,10u,  5u, 8u, 8u, 6u, 8u, 5u,15u,15u,
+     8u,15u, 3u, 5u, 6u,10u, 8u,15u, 15u, 3u,15u, 5u,15u,15u,15u,15u,
+     3u,15u, 5u, 5u, 5u, 8u, 5u,10u,  5u,10u, 8u,13u,15u,12u, 3u, 3u
+);
+const uint kAnchor3b[64] = uint[64](
+    15u, 8u, 8u, 3u,15u,15u, 3u, 8u, 15u,15u,15u,15u,15u,15u,15u, 8u,
+    15u, 8u,15u, 3u,15u, 8u,15u, 8u,  3u,15u, 6u,10u,15u,15u,10u, 8u,
+    15u, 3u,15u,10u,10u, 8u, 9u,10u,  6u,15u, 8u,15u, 3u, 6u, 6u, 8u,
+    15u, 3u,15u,15u,15u,15u,15u,15u, 15u,15u,15u,15u, 3u,15u,15u, 8u
+);
+
+const uint kW2[4]  = uint[4](0u, 21u, 43u, 64u);
+const uint kW3[8]  = uint[8](0u, 9u, 18u, 27u, 37u, 46u, 55u, 64u);
+const uint kW4[16] = uint[16](0u, 4u, 9u, 13u, 17u, 21u, 26u, 30u, 34u, 38u, 43u, 47u, 51u, 55u, 60u, 64u);
+
+uint bc7_interp(uint e0, uint e1, uint w_idx, uint nbits) {
+    uint w = (nbits == 2u) ? kW2[w_idx] : (nbits == 3u) ? kW3[w_idx] : kW4[w_idx];
+    return ((64u - w) * e0 + w * e1 + 32u) >> 6;
+}
+
+uint expand_bits(uint v, uint bits) {
+    return (v << (8u - bits)) | (v >> (2u * bits - 8u));
+}
+
+void decode_bc7(uvec4 blk, uint px, uint py, uint bz) {
+    uint m_bits = blk.x & 0xFFu;
+    if (m_bits == 0u) {
+        for (uint y = 0u; y < 4u && py + y < pc.h; y++)
+            for (uint x = 0u; x < 4u && px + x < pc.w; x++)
+                write_rgba8(px + x, py + y, bz, 0u);
+        return;
+    }
+    uint mode = uint(findLSB(m_bits));
+    uint bp = mode + 1u;
+
+    const uint ns_t[8]  = uint[8](3u, 2u, 3u, 2u, 1u, 1u, 1u, 2u);
+    const uint pb_t[8]  = uint[8](4u, 6u, 6u, 6u, 0u, 0u, 0u, 6u);
+    const uint rot_t[8] = uint[8](0u, 0u, 0u, 0u, 2u, 2u, 0u, 0u);
+    const uint is_t[8]  = uint[8](0u, 0u, 0u, 0u, 1u, 0u, 0u, 0u);
+    const uint cb_t[8]  = uint[8](4u, 6u, 5u, 7u, 5u, 7u, 7u, 5u);
+    const uint ab_t[8]  = uint[8](0u, 0u, 0u, 0u, 6u, 8u, 7u, 5u);
+    const uint epb_t[8] = uint[8](1u, 0u, 0u, 1u, 0u, 0u, 1u, 1u);
+    const uint spb_t[8] = uint[8](0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u);
+    const uint ib_t[8]  = uint[8](3u, 3u, 2u, 2u, 2u, 2u, 4u, 2u);
+    const uint ib2_t[8] = uint[8](0u, 0u, 0u, 0u, 3u, 2u, 0u, 0u);
+
+    uint ns = ns_t[mode];
+    uint part = (pb_t[mode] > 0u) ? get_bits(blk, bp, pb_t[mode]) : 0u;
+    uint rot  = (rot_t[mode] > 0u) ? get_bits(blk, bp, rot_t[mode]) : 0u;
+    uint isel = (is_t[mode] > 0u) ? get_bits(blk, bp, is_t[mode]) : 0u;
+
+    uint cb = cb_t[mode];
+    uint ab = ab_t[mode];
+    uvec4 ep[6];
+    for (uint i = 0u; i < 6u; i++) ep[i] = uvec4(0u);
+    for (uint c = 0u; c < 3u; c++) {
+        for (uint i = 0u; i < ns * 2u; i++) ep[i][c] = get_bits(blk, bp, cb);
+    }
+    if (ab > 0u) {
+        for (uint i = 0u; i < ns * 2u; i++) ep[i].a = get_bits(blk, bp, ab);
+    } else {
+        for (uint i = 0u; i < ns * 2u; i++) ep[i].a = 255u;
+    }
+
+    if (epb_t[mode] != 0u) {
+        for (uint i = 0u; i < ns * 2u; i++) {
+            uint p = get_bits(blk, bp, 1u);
+            ep[i].r = (ep[i].r << 1) | p;
+            ep[i].g = (ep[i].g << 1) | p;
+            ep[i].b = (ep[i].b << 1) | p;
+            if (ab > 0u) ep[i].a = (ep[i].a << 1) | p;
+        }
+        cb += 1u;
+        if (ab > 0u) ab += 1u;
+    } else if (spb_t[mode] != 0u) {
+        for (uint s = 0u; s < ns; s++) {
+            uint p = get_bits(blk, bp, 1u);
+            for (uint k = 0u; k < 2u; k++) {
+                uint i = s * 2u + k;
+                ep[i].r = (ep[i].r << 1) | p;
+                ep[i].g = (ep[i].g << 1) | p;
+                ep[i].b = (ep[i].b << 1) | p;
+            }
+        }
+        cb += 1u;
+    }
+
+    for (uint i = 0u; i < ns * 2u; i++) {
+        ep[i].r = expand_bits(ep[i].r, cb);
+        ep[i].g = expand_bits(ep[i].g, cb);
+        ep[i].b = expand_bits(ep[i].b, cb);
+        if (ab > 0u) ep[i].a = expand_bits(ep[i].a, ab);
+    }
+
+    uint ib1 = ib_t[mode];
+    uint ib2 = ib2_t[mode];
+    uint bp2 = bp;
+    if (ib2 > 0u) {
+        bp2 += 16u * ib1 - 1u; // 1 anchor at index 0
+    }
+
+    for (uint y = 0u; y < 4u && py + y < pc.h; y++) {
+        for (uint x = 0u; x < 4u && px + x < pc.w; x++) {
+            uint i = y * 4u + x;
+            uint sub = 0u;
+            bool is_anchor = (i == 0u);
+            if (ns == 2u) {
+                sub = (kPart2[part] >> i) & 1u;
+                is_anchor = is_anchor || (i == kAnchor2[part]);
+            } else if (ns == 3u) {
+                sub = (kPart3[part] >> (i * 2u)) & 3u;
+                is_anchor = is_anchor || (i == kAnchor3a[part]) || (i == kAnchor3b[part]);
+            }
+
+            // Compute bit offset for primary index i
+            uint anc_before = 1u;
+            if (ns == 2u && i > kAnchor2[part]) anc_before++;
+            if (ns == 3u) {
+                if (i > kAnchor3a[part]) anc_before++;
+                if (i > kAnchor3b[part]) anc_before++;
+            }
+            uint idx_bits = is_anchor ? (ib1 - 1u) : ib1;
+            uint idx_pos = bp + i * ib1 - (i > 0u ? anc_before : 0u);
+            uint w1 = get_bits_at(blk, idx_pos, idx_bits);
+
+            uint w2 = 0u;
+            if (ib2 > 0u) {
+                uint idx2_bits = (i == 0u) ? (ib2 - 1u) : ib2;
+                uint idx2_pos = bp2 + i * ib2 - (i > 0u ? 1u : 0u);
+                w2 = get_bits_at(blk, idx2_pos, idx2_bits);
+            }
+
+            uint cw = (isel != 0u) ? w2 : w1;
+            uint aw = (ib2 > 0u) ? ((isel != 0u) ? w1 : w2) : w1;
+            uint cnb = (isel != 0u) ? ib2 : ib1;
+            uint anb = (ib2 > 0u) ? ((isel != 0u) ? ib1 : ib2) : ib1;
+
+            uvec4 e0 = ep[sub * 2u];
+            uvec4 e1 = ep[sub * 2u + 1u];
+            uvec4 col = uvec4(
+                bc7_interp(e0.r, e1.r, cw, cnb),
+                bc7_interp(e0.g, e1.g, cw, cnb),
+                bc7_interp(e0.b, e1.b, cw, cnb),
+                (ab > 0u) ? bc7_interp(e0.a, e1.a, aw, anb) : 255u
+            );
+            if (rot == 1u) { uint t = col.a; col.a = col.r; col.r = t; }
+            else if (rot == 2u) { uint t = col.a; col.a = col.g; col.g = t; }
+            else if (rot == 3u) { uint t = col.a; col.a = col.b; col.b = t; }
+            write_rgba8(px + x, py + y, bz, pack_rgba8(col));
+        }
+    }
+}
+
+// --- BC6H decoder ---
+const uint kBc6hPart2[32] = uint[32](
+    0xCCCCu, 0x8888u, 0xEEEEu, 0xECC8u, 0xC880u, 0xFEECu, 0xFEC8u, 0xEC80u,
+    0xC800u, 0xFFECu, 0xFE80u, 0xE800u, 0xFFE8u, 0xFF00u, 0xFFF0u, 0xF000u,
+    0xF710u, 0x008Eu, 0x7100u, 0x08CEu, 0x008Cu, 0x7310u, 0x3100u, 0x8CCEu,
+    0x088Cu, 0x3110u, 0x6666u, 0x366Cu, 0x17E8u, 0x0FF0u, 0x718Eu, 0x399Cu
+);
+
+const uint kBc6hW3[8]  = uint[8](0u, 9u, 18u, 27u, 37u, 46u, 55u, 64u);
+const uint kBc6hW4[16] = uint[16](0u, 4u, 9u, 13u, 17u, 21u, 26u, 30u, 34u, 38u, 43u, 47u, 51u, 55u, 60u, 64u);
+
+int bc6h_unquantize(int val, uint bits, bool is_signed) {
+    if (!is_signed) {
+        if (bits >= 15u) return val;
+        if (val == 0) return 0;
+        if (val == int((1u << bits) - 1u)) return 0xFFFF;
+        return ((val << 16) + 0x8000) >> int(bits);
+    } else {
+        if (bits >= 16u) return val;
+        bool neg = val < 0;
+        int av = neg ? -val : val;
+        int r;
+        if (av == 0) r = 0;
+        else if (av >= int((1u << (bits - 1u)) - 1u)) r = 0x7FFF;
+        else r = ((av << 15) + 0x4000) >> int(bits - 1u);
+        return neg ? -r : r;
+    }
+}
+
+uint bc6h_finish_unquantize(int val, bool is_signed) {
+    if (!is_signed) {
+        return uint((val * 31) >> 6);
+    } else {
+        int s = (val < 0) ? 0x8000 : 0;
+        int av = (val < 0) ? -val : val;
+        return uint(s | ((av * 31) >> 5));
+    }
+}
+
+int bc6h_mask(int v, uint bits, bool is_signed) {
+    if (is_signed) return sign_extend(uint(v), bits);
+    return int(uint(v) & ((1u << bits) - 1u));
+}
+
+void decode_bc6h(uvec4 blk, uint px, uint py, uint bz, bool is_signed, bool to_rgba8) {
+    uint m2 = blk.x & 0x3u;
+    uint m5 = blk.x & 0x1Fu;
+    int mode = -1;
+    if (m2 == 0u) mode = 0;
+    else if (m2 == 1u) mode = 1;
+    else if (m5 == 2u) mode = 2;
+    else if (m5 == 6u) mode = 3;
+    else if (m5 == 10u) mode = 4;
+    else if (m5 == 14u) mode = 5;
+    else if (m5 == 18u) mode = 6;
+    else if (m5 == 22u) mode = 7;
+    else if (m5 == 26u) mode = 8;
+    else if (m5 == 30u) mode = 9;
+    else if (m5 == 3u) mode = 10;
+    else if (m5 == 7u) mode = 11;
+    else if (m5 == 11u) mode = 12;
+    else if (m5 == 15u) mode = 13;
+
+    if (mode < 0) {
+        for (uint y = 0u; y < 4u && py + y < pc.h; y++)
+            for (uint x = 0u; x < 4u && px + x < pc.w; x++) {
+                if (to_rgba8) write_rgba8(px + x, py + y, bz, 0xFF000000u);
+                else write_rgba16f(px + x, py + y, bz, uvec4(0u, 0u, 0u, 0x3C00u));
+            }
+        return;
+    }
+
+    // Mode tables: base_bits, delta_bits (r, g, b), transformed, two_subsets
+    const uint base_bits[14] = uint[14](10u, 7u, 11u, 11u, 11u, 9u, 8u, 8u, 8u, 6u, 10u, 11u, 12u, 16u);
+    const uvec3 dbits[14] = uvec3[14](
+        uvec3(5u,5u,5u), uvec3(6u,6u,6u), uvec3(5u,4u,4u), uvec3(4u,5u,4u),
+        uvec3(4u,4u,5u), uvec3(5u,5u,5u), uvec3(6u,5u,5u), uvec3(5u,6u,5u),
+        uvec3(5u,5u,6u), uvec3(6u,6u,6u), uvec3(10u,10u,10u), uvec3(9u,9u,9u),
+        uvec3(8u,8u,8u), uvec3(4u,4u,4u)
+    );
+    const bool xform[14] = bool[14](true, true, true, true, true, true, true, true, true, false, false, true, true, true);
+    const bool two_sub[14] = bool[14](true, true, true, true, true, true, true, true, true, true, false, false, false, false);
+
+    uint ep_bits = base_bits[mode];
+    uvec3 db = dbits[mode];
+    bool is_xf = xform[mode];
+    bool has2 = two_sub[mode];
+
+    ivec3 ep[4];
+    for (int i = 0; i < 4; i++) ep[i] = ivec3(0);
+    uint bp = (mode < 2) ? 2u : 5u;
+
+    // Unpack endpoints per BC6H bit-packing layout
+    if (mode == 0) {
+        ep[2].y |= int(get_bits(blk, bp, 1u)) << 4;
+        ep[3].y |= int(get_bits(blk, bp, 1u)) << 4;
+        ep[3].z |= int(get_bits(blk, bp, 1u)) << 4;
+        ep[0].x = int(get_bits(blk, bp, 10u)); ep[0].y = int(get_bits(blk, bp, 10u)); ep[0].z = int(get_bits(blk, bp, 10u));
+        ep[1].x = int(get_bits(blk, bp, 5u));  ep[1].y = int(get_bits(blk, bp, 5u));  ep[1].z = int(get_bits(blk, bp, 5u));
+        ep[2].x = int(get_bits(blk, bp, 5u));
+        ep[2].y |= int(get_bits(blk, bp, 4u));
+        ep[3].x = int(get_bits(blk, bp, 5u));
+        ep[3].z |= int(get_bits(blk, bp, 4u));
+        ep[2].z = int(get_bits(blk, bp, 5u));
+        ep[3].y |= int(get_bits(blk, bp, 4u));
+    } else if (mode == 1) {
+        ep[2].y |= int(get_bits(blk, bp, 1u)) << 5;
+        ep[3].y |= int(get_bits(blk, bp, 1u)) << 5;
+        ep[3].z |= int(get_bits(blk, bp, 1u)) << 5;
+        ep[0].x = int(get_bits(blk, bp, 7u)); ep[0].y = int(get_bits(blk, bp, 7u)); ep[0].z = int(get_bits(blk, bp, 7u));
+        ep[1].x = int(get_bits(blk, bp, 6u)); ep[1].y = int(get_bits(blk, bp, 6u)); ep[1].z = int(get_bits(blk, bp, 6u));
+        ep[2].x = int(get_bits(blk, bp, 6u));
+        ep[2].y |= int(get_bits(blk, bp, 5u));
+        ep[3].x = int(get_bits(blk, bp, 6u));
+        ep[3].z |= int(get_bits(blk, bp, 5u));
+        ep[2].z = int(get_bits(blk, bp, 6u));
+        ep[3].y |= int(get_bits(blk, bp, 5u));
+    } else if (mode == 2) {
+        ep[0].x = int(get_bits(blk, bp, 10u)); ep[0].y = int(get_bits(blk, bp, 10u)); ep[0].z = int(get_bits(blk, bp, 10u));
+        ep[1].x = int(get_bits(blk, bp, 5u));  ep[0].x |= int(get_bits(blk, bp, 1u)) << 10;
+        ep[2].y = int(get_bits(blk, bp, 4u));
+        ep[1].y = int(get_bits(blk, bp, 4u));  ep[0].y |= int(get_bits(blk, bp, 1u)) << 10;
+        ep[3].z = int(get_bits(blk, bp, 1u));  ep[2].z = int(get_bits(blk, bp, 4u));
+        ep[1].z = int(get_bits(blk, bp, 4u));  ep[0].z |= int(get_bits(blk, bp, 1u)) << 10;
+        ep[3].x = int(get_bits(blk, bp, 5u));
+        ep[2].x = int(get_bits(blk, bp, 5u));
+        ep[3].y = int(get_bits(blk, bp, 4u));
+        ep[3].z |= int(get_bits(blk, bp, 3u)) << 1;
+    } else if (mode == 3) {
+        ep[0].x = int(get_bits(blk, bp, 10u)); ep[0].y = int(get_bits(blk, bp, 10u)); ep[0].z = int(get_bits(blk, bp, 10u));
+        ep[1].x = int(get_bits(blk, bp, 4u));  ep[0].x |= int(get_bits(blk, bp, 1u)) << 10;
+        ep[3].y = int(get_bits(blk, bp, 1u));  ep[2].y = int(get_bits(blk, bp, 4u));
+        ep[1].y = int(get_bits(blk, bp, 5u));  ep[0].y |= int(get_bits(blk, bp, 1u)) << 10;
+        ep[2].z = int(get_bits(blk, bp, 4u));
+        ep[1].z = int(get_bits(blk, bp, 4u));  ep[0].z |= int(get_bits(blk, bp, 1u)) << 10;
+        ep[3].x = int(get_bits(blk, bp, 4u));  ep[3].y |= int(get_bits(blk, bp, 1u)) << 4;
+        ep[2].x = int(get_bits(blk, bp, 4u));
+        ep[2].y |= int(get_bits(blk, bp, 1u)) << 4;
+        ep[3].z = int(get_bits(blk, bp, 4u));
+    } else if (mode == 4) {
+        ep[0].x = int(get_bits(blk, bp, 10u)); ep[0].y = int(get_bits(blk, bp, 10u)); ep[0].z = int(get_bits(blk, bp, 10u));
+        ep[1].x = int(get_bits(blk, bp, 4u));  ep[0].x |= int(get_bits(blk, bp, 1u)) << 10;
+        ep[2].y = int(get_bits(blk, bp, 4u));
+        ep[1].y = int(get_bits(blk, bp, 4u));  ep[0].y |= int(get_bits(blk, bp, 1u)) << 10;
+        ep[3].z = int(get_bits(blk, bp, 1u));  ep[2].z = int(get_bits(blk, bp, 5u));
+        ep[1].z = int(get_bits(blk, bp, 5u));  ep[0].z |= int(get_bits(blk, bp, 1u)) << 10;
+        ep[3].x = int(get_bits(blk, bp, 4u));
+        ep[2].x = int(get_bits(blk, bp, 4u));
+        ep[3].y = int(get_bits(blk, bp, 4u));
+        ep[3].z |= int(get_bits(blk, bp, 4u)) << 1;
+    } else if (mode == 5) {
+        ep[0].x = int(get_bits(blk, bp, 9u));  ep[2].y = int(get_bits(blk, bp, 1u)) << 4;
+        ep[0].y = int(get_bits(blk, bp, 9u));  ep[3].y = int(get_bits(blk, bp, 1u)) << 4;
+        ep[0].z = int(get_bits(blk, bp, 9u));  ep[3].z = int(get_bits(blk, bp, 1u)) << 4;
+        ep[1].x = int(get_bits(blk, bp, 5u));  ep[1].y = int(get_bits(blk, bp, 5u));  ep[1].z = int(get_bits(blk, bp, 5u));
+        ep[2].x = int(get_bits(blk, bp, 5u));  ep[2].y |= int(get_bits(blk, bp, 4u));
+        ep[3].x = int(get_bits(blk, bp, 5u));  ep[3].z |= int(get_bits(blk, bp, 4u));
+        ep[2].z = int(get_bits(blk, bp, 5u));  ep[3].y |= int(get_bits(blk, bp, 4u));
+    } else if (mode == 6) {
+        ep[0].x = int(get_bits(blk, bp, 8u));  ep[3].y = int(get_bits(blk, bp, 1u)) << 4; ep[2].z = int(get_bits(blk, bp, 1u)) << 4;
+        ep[0].y = int(get_bits(blk, bp, 8u));  ep[3].z = int(get_bits(blk, bp, 1u)) << 4; ep[2].y = int(get_bits(blk, bp, 1u)) << 4;
+        ep[0].z = int(get_bits(blk, bp, 8u));  ep[3].x = int(get_bits(blk, bp, 1u)) << 5;
+        ep[1].x = int(get_bits(blk, bp, 6u));  ep[1].y = int(get_bits(blk, bp, 5u));  ep[1].z = int(get_bits(blk, bp, 5u));
+        ep[2].x = int(get_bits(blk, bp, 6u));  ep[2].y |= int(get_bits(blk, bp, 4u));
+        ep[3].x |= int(get_bits(blk, bp, 5u)); ep[3].z |= int(get_bits(blk, bp, 4u));
+        ep[2].z |= int(get_bits(blk, bp, 4u)); ep[3].y |= int(get_bits(blk, bp, 4u));
+    } else if (mode == 7) {
+        ep[0].x = int(get_bits(blk, bp, 8u));  ep[3].y = int(get_bits(blk, bp, 2u)) << 4;
+        ep[0].y = int(get_bits(blk, bp, 8u));  ep[3].z = int(get_bits(blk, bp, 1u)) << 4; ep[2].y = int(get_bits(blk, bp, 1u)) << 5;
+        ep[0].z = int(get_bits(blk, bp, 8u));  ep[2].z = int(get_bits(blk, bp, 1u)) << 4;
+        ep[1].x = int(get_bits(blk, bp, 5u));  ep[1].y = int(get_bits(blk, bp, 6u));  ep[1].z = int(get_bits(blk, bp, 5u));
+        ep[2].x = int(get_bits(blk, bp, 5u));  ep[2].y |= int(get_bits(blk, bp, 5u));
+        ep[3].x = int(get_bits(blk, bp, 5u));  ep[3].z |= int(get_bits(blk, bp, 4u));
+        ep[2].z |= int(get_bits(blk, bp, 4u)); ep[3].y |= int(get_bits(blk, bp, 4u));
+    } else if (mode == 8) {
+        ep[0].x = int(get_bits(blk, bp, 8u));  ep[3].y = int(get_bits(blk, bp, 1u)) << 4; ep[3].z = int(get_bits(blk, bp, 1u)) << 5;
+        ep[0].y = int(get_bits(blk, bp, 8u));  ep[2].y = int(get_bits(blk, bp, 1u)) << 4; ep[2].z = int(get_bits(blk, bp, 1u)) << 5;
+        ep[0].z = int(get_bits(blk, bp, 8u));  ep[3].z |= int(get_bits(blk, bp, 1u)) << 4;
+        ep[1].x = int(get_bits(blk, bp, 5u));  ep[1].y = int(get_bits(blk, bp, 5u));  ep[1].z = int(get_bits(blk, bp, 6u));
+        ep[2].x = int(get_bits(blk, bp, 5u));  ep[2].y |= int(get_bits(blk, bp, 4u));
+        ep[3].x = int(get_bits(blk, bp, 5u));  ep[3].z |= int(get_bits(blk, bp, 4u));
+        ep[2].z |= int(get_bits(blk, bp, 5u)); ep[3].y |= int(get_bits(blk, bp, 4u));
+    } else if (mode == 9) {
+        ep[0].x = int(get_bits(blk, bp, 6u));  ep[3].y = int(get_bits(blk, bp, 1u)) << 4; ep[2].z = int(get_bits(blk, bp, 1u)) << 4;
+        ep[0].y = int(get_bits(blk, bp, 6u));  ep[2].y = int(get_bits(blk, bp, 2u)) << 4;
+        ep[0].z = int(get_bits(blk, bp, 6u));  ep[3].z = int(get_bits(blk, bp, 1u)) << 4;
+        ep[1].x = int(get_bits(blk, bp, 6u));  ep[1].y = int(get_bits(blk, bp, 6u));  ep[1].z = int(get_bits(blk, bp, 6u));
+        ep[2].x = int(get_bits(blk, bp, 6u));  ep[2].y |= int(get_bits(blk, bp, 4u));
+        ep[3].x = int(get_bits(blk, bp, 6u));  ep[3].z |= int(get_bits(blk, bp, 4u));
+        ep[2].z |= int(get_bits(blk, bp, 4u)); ep[3].y |= int(get_bits(blk, bp, 4u));
+    } else if (mode == 10) {
+        ep[0].x = int(get_bits(blk, bp, 10u)); ep[0].y = int(get_bits(blk, bp, 10u)); ep[0].z = int(get_bits(blk, bp, 10u));
+        ep[1].x = int(get_bits(blk, bp, 10u)); ep[1].y = int(get_bits(blk, bp, 10u)); ep[1].z = int(get_bits(blk, bp, 10u));
+    } else if (mode == 11) {
+        ep[0].x = int(get_bits(blk, bp, 10u)); ep[0].y = int(get_bits(blk, bp, 10u)); ep[0].z = int(get_bits(blk, bp, 10u));
+        ep[1].x = int(get_bits(blk, bp, 9u));  ep[0].x |= int(get_bits(blk, bp, 1u)) << 10;
+        ep[1].y = int(get_bits(blk, bp, 9u));  ep[0].y |= int(get_bits(blk, bp, 1u)) << 10;
+        ep[1].z = int(get_bits(blk, bp, 9u));  ep[0].z |= int(get_bits(blk, bp, 1u)) << 10;
+    } else if (mode == 12) {
+        ep[0].x = int(get_bits(blk, bp, 10u)); ep[0].y = int(get_bits(blk, bp, 10u)); ep[0].z = int(get_bits(blk, bp, 10u));
+        ep[1].x = int(get_bits(blk, bp, 8u));  ep[0].x |= int(get_bits(blk, bp, 2u)) << 10;
+        ep[1].y = int(get_bits(blk, bp, 8u));  ep[0].y |= int(get_bits(blk, bp, 2u)) << 10;
+        ep[1].z = int(get_bits(blk, bp, 8u));  ep[0].z |= int(get_bits(blk, bp, 2u)) << 10;
+    } else {
+        ep[0].x = int(get_bits(blk, bp, 10u)); ep[0].y = int(get_bits(blk, bp, 10u)); ep[0].z = int(get_bits(blk, bp, 10u));
+        ep[1].x = int(get_bits(blk, bp, 4u));  ep[0].x |= int(get_bits(blk, bp, 6u)) << 10;
+        ep[1].y = int(get_bits(blk, bp, 4u));  ep[0].y |= int(get_bits(blk, bp, 6u)) << 10;
+        ep[1].z = int(get_bits(blk, bp, 4u));  ep[0].z |= int(get_bits(blk, bp, 6u)) << 10;
+    }
+
+    uint part = has2 ? get_bits(blk, bp, 5u) : 0u;
+    uint ib = has2 ? 3u : 4u;
+
+    if (is_signed) {
+        ep[0] = ivec3(sign_extend(uint(ep[0].x), ep_bits), sign_extend(uint(ep[0].y), ep_bits), sign_extend(uint(ep[0].z), ep_bits));
+    }
+    int nep = has2 ? 4 : 2;
+    for (int i = 1; i < nep; i++) {
+        if (is_xf) {
+            ep[i].x = bc6h_mask(ep[0].x + sign_extend(uint(ep[i].x), db.x), ep_bits, is_signed);
+            ep[i].y = bc6h_mask(ep[0].y + sign_extend(uint(ep[i].y), db.y), ep_bits, is_signed);
+            ep[i].z = bc6h_mask(ep[0].z + sign_extend(uint(ep[i].z), db.z), ep_bits, is_signed);
+        } else if (is_signed) {
+            ep[i] = ivec3(sign_extend(uint(ep[i].x), db.x), sign_extend(uint(ep[i].y), db.y), sign_extend(uint(ep[i].z), db.z));
+        }
+    }
+    for (int i = 0; i < nep; i++) {
+        ep[i].x = bc6h_unquantize(ep[i].x, ep_bits, is_signed);
+        ep[i].y = bc6h_unquantize(ep[i].y, ep_bits, is_signed);
+        ep[i].z = bc6h_unquantize(ep[i].z, ep_bits, is_signed);
+    }
+
+    for (uint y = 0u; y < 4u && py + y < pc.h; y++) {
+        for (uint x = 0u; x < 4u && px + x < pc.w; x++) {
+            uint i = y * 4u + x;
+            uint sub = has2 ? ((kBc6hPart2[part] >> i) & 1u) : 0u;
+            uint anc = has2 ? kAnchor2[part] : 0u;
+            bool is_anc = (i == 0u) || (has2 && i == anc);
+            uint anc_before = 1u + ((has2 && i > anc) ? 1u : 0u);
+            uint idx_bits = is_anc ? (ib - 1u) : ib;
+            uint idx_pos = bp + i * ib - (i > 0u ? anc_before : 0u);
+            uint wi = get_bits_at(blk, idx_pos, idx_bits);
+            uint w = has2 ? kBc6hW3[wi] : kBc6hW4[wi];
+
+            ivec3 e0 = ep[sub * 2u];
+            ivec3 e1 = ep[sub * 2u + 1u];
+            ivec3 c = (int(64u - w) * e0 + int(w) * e1 + 32) >> 6;
+            uvec4 h4 = uvec4(
+                bc6h_finish_unquantize(c.x, is_signed),
+                bc6h_finish_unquantize(c.y, is_signed),
+                bc6h_finish_unquantize(c.z, is_signed),
+                0x3C00u
+            );
+            if (to_rgba8) {
+                write_rgba8(px + x, py + y, bz, pack_rgba8(uvec4(half_to_u8(h4.x), half_to_u8(h4.y), half_to_u8(h4.z), 255u)));
+            } else {
+                write_rgba16f(px + x, py + y, bz, h4);
+            }
+        }
+    }
+}
+
+void main() {
+    uint bx = gl_GlobalInvocationID.x;
+    uint by = gl_GlobalInvocationID.y;
+    uint bz = gl_GlobalInvocationID.z;
+    if (bx >= pc.bx_n || by >= pc.by_n || bz >= pc.z) return;
+
+    uint px = bx * 4u;
+    uint py = by * 4u;
+    bool b8 = (pc.dec == 8u || pc.dec == 11u || pc.dec == 12u || pc.dec == 15u);
+    uint wpb = b8 ? 2u : 4u;
+    uint base = bz * pc.gslice + (by * pc.bx_n + bx) * wpb;
+
+    if (pc.dec == 1u) {
+        uvec4 blk = uvec4(src.data[base], src.data[base + 1u], src.data[base + 2u], src.data[base + 3u]);
+        decode_bc7(blk, px, py, bz);
+    } else if (pc.dec == 2u || pc.dec == 3u || pc.dec == 4u || pc.dec == 5u) {
+        uvec4 blk = uvec4(src.data[base], src.data[base + 1u], src.data[base + 2u], src.data[base + 3u]);
+        decode_bc6h(blk, px, py, bz, (pc.dec == 2u || pc.dec == 4u), (pc.dec == 4u || pc.dec == 5u));
+    } else if (pc.dec == 8u || pc.dec == 15u) {
+        decode_bc1(src.data[base], src.data[base + 1u], px, py, bz, pc.dec == 15u, false, 0u, 0u);
+    } else if (pc.dec == 9u || pc.dec == 10u) {
+        decode_bc1(src.data[base + 2u], src.data[base + 3u], px, py, bz, false, true, src.data[base], src.data[base + 1u]);
+    } else if (pc.dec == 11u || pc.dec == 12u) {
+        bool is_s = (pc.dec == 12u);
+        uint w0 = src.data[base], w1 = src.data[base + 1u];
+        for (uint y = 0u; y < 4u && py + y < pc.h; y++) {
+            uint row_w = 0u;
+            for (uint x = 0u; x < 4u; x++) {
+                uint v = (px + x < pc.w) ? decode_bc4_chan(w0, w1, is_s, y * 4u + x) : 0u;
+                row_w |= v << (x * 8u);
+            }
+            dst.data[bz * pc.hslice + ((py + y) * pc.hw + px) / 4u] = row_w;
+        }
+    } else if (pc.dec == 13u || pc.dec == 14u) {
+        bool is_s = (pc.dec == 14u);
+        uint r0 = src.data[base], r1 = src.data[base + 1u];
+        uint g0 = src.data[base + 2u], g1 = src.data[base + 3u];
+        for (uint y = 0u; y < 4u && py + y < pc.h; y++) {
+            uint lo = 0u, hi = 0u;
+            for (uint x = 0u; x < 2u; x++) {
+                uint r = (px + x < pc.w) ? decode_bc4_chan(r0, r1, is_s, y * 4u + x) : 0u;
+                uint g = (px + x < pc.w) ? decode_bc4_chan(g0, g1, is_s, y * 4u + x) : 0u;
+                lo |= (r | (g << 8)) << (x * 16u);
+            }
+            for (uint x = 2u; x < 4u; x++) {
+                uint r = (px + x < pc.w) ? decode_bc4_chan(r0, r1, is_s, y * 4u + x) : 0u;
+                uint g = (px + x < pc.w) ? decode_bc4_chan(g0, g1, is_s, y * 4u + x) : 0u;
+                hi |= (r | (g << 8)) << ((x - 2u) * 16u);
+            }
+            uint widx = bz * pc.hslice + ((py + y) * pc.hw + px) / 2u;
+            dst.data[widx] = lo;
+            dst.data[widx + 1u] = hi;
+        }
+    }
+}

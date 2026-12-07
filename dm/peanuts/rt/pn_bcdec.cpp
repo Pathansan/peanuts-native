@@ -1,8 +1,10 @@
 // PEANUTS: software BC6H/BC7 decode fallback for GPUs without hardware BPTC (e.g. PowerVR).
 // Wraps bc_decoder (already compiled into peanuts_rt) with C linkage for vka_tex.c.
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <thread>
 #include "bc_decoder.h"
 
@@ -130,8 +132,8 @@ static void encode_astc4x4_rgba8(const uint8_t rgba[16 * 4], uint8_t out[16]) {
         }
     }
 
-    // Header: 11-bit mode (0x53 opaque 3-bit, 0x42 alpha 2-bit), 2-bit parts=0, 4-bit CEM (8 or 12).
-    put_bits_le(out, 0, opaque ? 0x53ull : 0x42ull, 11);
+    // Header: 11-bit mode (0x52 opaque 3-bit R=5, 0x41 alpha 2-bit R=2), 2-bit parts=0, 4-bit CEM (8 or 12).
+    put_bits_le(out, 0, opaque ? 0x52ull : 0x41ull, 11);
     put_bits_le(out, 11, 0ull, 2);
     put_bits_le(out, 13, opaque ? 8ull : 12ull, 4);
     for (int c = 0; c < nch; c++) {
@@ -147,68 +149,168 @@ static void encode_astc4x4_rgba8(const uint8_t rgba[16 * 4], uint8_t out[16]) {
     for (int b = 0; b < nbytes; b++) out[15 - b] = rev8((uint8_t)((wpacked >> (b * 8)) & 0xFFu));
 }
 
-extern "C" void pn_decode_bc_rows(int dec, const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h) {
-    if (!dst || !w || !h) return;
-    if (dec == 6) { std::memset(dst, 0, (size_t)w * h * 8u); return; }
-    if (!src) return;
-    const uint32_t bx_n = (w + 3u) / 4u;
-    const uint32_t by_n = (h + 3u) / 4u;
-    if (dec == 7) {
-        auto run_rows = [&](uint32_t y0, uint32_t y1) {
-            for (uint32_t by = y0; by < y1; by++) {
-                for (uint32_t bx = 0; bx < bx_n; bx++) {
-                    const uint8_t *blk = src + ((size_t)by * bx_n + bx) * 16u;
-                    uint8_t *out = dst + ((size_t)by * bx_n + bx) * 16u;
-                    uint8_t rgba[16 * 4];
-                    bcn::DecodeBc7(blk, rgba, 0, 0, 4, 4);
-                    encode_astc4x4_rgba8(rgba, out);
-                }
-            }
-        };
-        if (by_n >= 16u && (size_t)bx_n * by_n >= 512u) {
-            constexpr uint32_t nt = 4u;
-            std::thread ts[nt - 1u];
-            for (uint32_t t = 0; t < nt - 1u; t++) {
-                uint32_t y0 = (by_n * t) / nt, y1 = (by_n * (t + 1u)) / nt;
-                ts[t] = std::thread(run_rows, y0, y1);
-            }
-            run_rows((by_n * (nt - 1u)) / nt, by_n);
-            for (uint32_t t = 0; t < nt - 1u; t++) ts[t].join();
-        } else {
-            run_rows(0u, by_n);
+namespace {
+
+// Persistent 3-worker pool (+ calling thread = 4 threads) to avoid per-upload pthread_create/join overhead.
+class BcWorkerPool {
+  public:
+    static constexpr uint32_t kWorkers = 3u;
+    using RowFn = void (*)(void *, uint32_t, uint32_t);
+
+    BcWorkerPool() {
+        for (uint32_t t = 0; t < kWorkers; t++) {
+            workers_[t] = std::thread([this, t] { worker_loop(t); });
         }
-        return;
     }
-    const size_t gbpb = (dec == 8 || dec == 11 || dec == 12) ? 8u : 16u;
-    const size_t out_bpp = (dec == 11 || dec == 12) ? 1u : (dec == 13 || dec == 14) ? 2u : (dec == 2 || dec == 3) ? 8u : 4u;
-    const size_t pitch = (size_t)w * out_bpp;
-    for (uint32_t by = 0; by < by_n; by++) {
+
+    ~BcWorkerPool() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stop_ = true;
+            gen_++;
+        }
+        cv_work_.notify_all();
+        for (uint32_t t = 0; t < kWorkers; t++) {
+            if (workers_[t].joinable()) workers_[t].join();
+        }
+    }
+
+    void run(uint32_t by_n, RowFn fn, void *ctx) {
+        std::unique_lock<std::mutex> dlock(dispatch_mu_, std::try_to_lock);
+        if (!dlock.owns_lock()) {
+            fn(ctx, 0u, by_n);
+            return;
+        }
+        constexpr uint32_t nt = kWorkers + 1u;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            fn_ = fn;
+            ctx_ = ctx;
+            for (uint32_t t = 0; t < kWorkers; t++) {
+                ranges_[t][0] = (by_n * t) / nt;
+                ranges_[t][1] = (by_n * (t + 1u)) / nt;
+            }
+            active_ = kWorkers;
+            gen_++;
+        }
+        cv_work_.notify_all();
+        fn(ctx, (by_n * kWorkers) / nt, by_n);
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_done_.wait(lock, [this] { return active_ == 0u; });
+    }
+
+  private:
+    void worker_loop(uint32_t id) {
+        uint64_t seen = 0;
+        for (;;) {
+            RowFn fn = nullptr;
+            void *ctx = nullptr;
+            uint32_t y0 = 0, y1 = 0;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_work_.wait(lock, [this, &seen] { return stop_ || gen_ != seen; });
+                if (stop_) return;
+                seen = gen_;
+                fn = fn_;
+                ctx = ctx_;
+                y0 = ranges_[id][0];
+                y1 = ranges_[id][1];
+            }
+            fn(ctx, y0, y1);
+            std::lock_guard<std::mutex> lock(mu_);
+            if (--active_ == 0u) cv_done_.notify_one();
+        }
+    }
+
+    std::mutex dispatch_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    RowFn fn_ = nullptr;
+    void *ctx_ = nullptr;
+    uint32_t ranges_[kWorkers][2] = {};
+    uint32_t active_ = 0;
+    uint64_t gen_ = 0;
+    bool stop_ = false;
+    std::thread workers_[kWorkers];
+};
+
+void dispatch_rows(uint32_t bx_n, uint32_t by_n, BcWorkerPool::RowFn fn, void *ctx) {
+    if (by_n >= 16u && (size_t)bx_n * by_n >= 512u) {
+        static BcWorkerPool pool;
+        pool.run(by_n, fn, ctx);
+    } else {
+        fn(ctx, 0u, by_n);
+    }
+}
+
+struct AstcJob {
+    const uint8_t *src;
+    uint8_t *dst;
+    uint32_t bx_n;
+};
+
+void run_astc_rows(void *p, uint32_t y0, uint32_t y1) {
+    const auto *j = static_cast<const AstcJob *>(p);
+    for (uint32_t by = y0; by < y1; by++) {
+        for (uint32_t bx = 0; bx < j->bx_n; bx++) {
+            const uint8_t *blk = j->src + ((size_t)by * j->bx_n + bx) * 16u;
+            uint8_t *out = j->dst + ((size_t)by * j->bx_n + bx) * 16u;
+            uint8_t rgba[16 * 4];
+            bcn::DecodeBc7(blk, rgba, 0, 0, 4, 4);
+            encode_astc4x4_rgba8(rgba, out);
+        }
+    }
+}
+
+struct PixelJob {
+    int dec;
+    const uint8_t *src;
+    uint8_t *dst;
+    uint32_t w;
+    uint32_t h;
+    uint32_t bx_n;
+    size_t gbpb;
+    size_t out_bpp;
+    size_t pitch;
+};
+
+void run_pixel_rows(void *p, uint32_t y0, uint32_t y1) {
+    const auto *j = static_cast<const PixelJob *>(p);
+    for (uint32_t by = y0; by < y1; by++) {
         const uint32_t py = by * 4u;
-        for (uint32_t bx = 0; bx < bx_n; bx++) {
+        for (uint32_t bx = 0; bx < j->bx_n; bx++) {
             const uint32_t px = bx * 4u;
-            const uint8_t *blk = src + ((size_t)by * bx_n + bx) * gbpb;
-            uint8_t *out = dst + (size_t)py * pitch + (size_t)px * out_bpp;
-            if (dec == 1) {
-                bcn::DecodeBc7(blk, out, px, py, w, h);
-            } else if (dec == 8) {
-                bcn::DecodeBc1(blk, out, px, py, w, h);
-            } else if (dec == 9) {
-                bcn::DecodeBc2(blk, out, px, py, w, h);
-            } else if (dec == 10) {
-                bcn::DecodeBc3(blk, out, px, py, w, h);
-            } else if (dec == 11 || dec == 12) {
-                bcn::DecodeBc4(blk, out, px, py, w, h, dec == 12);
-            } else if (dec == 13 || dec == 14) {
-                bcn::DecodeBc5(blk, out, px, py, w, h, dec == 14);
-            } else if (dec == 2 || dec == 3) {
-                bcn::DecodeBc6(blk, out, px, py, w, h, dec == 2);
-            } else if (dec == 4 || dec == 5) {
+            const uint8_t *blk = j->src + ((size_t)by * j->bx_n + bx) * j->gbpb;
+            uint8_t *out = j->dst + (size_t)py * j->pitch + (size_t)px * j->out_bpp;
+            if (j->dec == 1) {
+                bcn::DecodeBc7(blk, out, px, py, j->w, j->h);
+            } else if (j->dec == 8 || j->dec == 15) {
+                bcn::DecodeBc1(blk, out, px, py, j->w, j->h);
+                if (j->dec == 15) {
+                    for (uint32_t y = 0; y < 4u && py + y < j->h; y++) {
+                        for (uint32_t x = 0; x < 4u && px + x < j->w; x++) {
+                            out[(size_t)y * j->pitch + (size_t)x * 4u + 3u] = 255;
+                        }
+                    }
+                }
+            } else if (j->dec == 9) {
+                bcn::DecodeBc2(blk, out, px, py, j->w, j->h);
+            } else if (j->dec == 10) {
+                bcn::DecodeBc3(blk, out, px, py, j->w, j->h);
+            } else if (j->dec == 11 || j->dec == 12) {
+                bcn::DecodeBc4(blk, out, px, py, j->w, j->h, j->dec == 12);
+            } else if (j->dec == 13 || j->dec == 14) {
+                bcn::DecodeBc5(blk, out, px, py, j->w, j->h, j->dec == 14);
+            } else if (j->dec == 2 || j->dec == 3) {
+                bcn::DecodeBc6(blk, out, px, py, j->w, j->h, j->dec == 2);
+            } else if (j->dec == 4 || j->dec == 5) {
                 uint16_t tmp16[16 * 4];
-                bcn::DecodeBc6(blk, reinterpret_cast<uint8_t *>(tmp16), 0, 0, 4, 4, dec == 4);
-                for (uint32_t y = 0; y < 4u && py + y < h; y++) {
-                    for (uint32_t x = 0; x < 4u && px + x < w; x++) {
+                bcn::DecodeBc6(blk, reinterpret_cast<uint8_t *>(tmp16), 0, 0, 4, 4, j->dec == 4);
+                for (uint32_t y = 0; y < 4u && py + y < j->h; y++) {
+                    for (uint32_t x = 0; x < 4u && px + x < j->w; x++) {
                         const uint16_t *p16 = &tmp16[(y * 4u + x) * 4u];
-                        uint8_t *p8 = dst + (size_t)(py + y) * pitch + (size_t)(px + x) * 4u;
+                        uint8_t *p8 = out + (size_t)y * j->pitch + (size_t)x * 4u;
                         p8[0] = half_to_u8(p16[0]);
                         p8[1] = half_to_u8(p16[1]);
                         p8[2] = half_to_u8(p16[2]);
@@ -218,4 +320,23 @@ extern "C" void pn_decode_bc_rows(int dec, const uint8_t *src, uint8_t *dst, uin
             }
         }
     }
+}
+
+} // namespace
+
+extern "C" void pn_decode_bc_rows(int dec, const uint8_t *src, uint8_t *dst, uint32_t w, uint32_t h) {
+    if (!dst || !w || !h) return;
+    if (dec == 6) { std::memset(dst, 0, (size_t)w * h * 8u); return; }
+    if (!src) return;
+    const uint32_t bx_n = (w + 3u) / 4u;
+    const uint32_t by_n = (h + 3u) / 4u;
+    if (dec == 7) {
+        AstcJob job{src, dst, bx_n};
+        dispatch_rows(bx_n, by_n, run_astc_rows, &job);
+        return;
+    }
+    const size_t gbpb = (dec == 8 || dec == 11 || dec == 12 || dec == 15) ? 8u : 16u;
+    const size_t out_bpp = (dec == 11 || dec == 12) ? 1u : (dec == 13 || dec == 14) ? 2u : (dec == 2 || dec == 3) ? 8u : 4u;
+    PixelJob job{dec, src, dst, w, h, bx_n, gbpb, out_bpp, (size_t)w * out_bpp};
+    dispatch_rows(bx_n, by_n, run_pixel_rows, &job);
 }
