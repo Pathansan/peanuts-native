@@ -101,16 +101,17 @@ jobs:
           rm -rf ~/.ondevice-stage && mv ~/.ondevice-work/stage ~/.ondevice-stage && rm -rf ~/.ondevice-work
 
       - name: Decode signing keystore
-        if: ${{ secrets.ANDROID_KEYSTORE_B64 != '' }}
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
-          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/dev-signing.jks"
-          echo "NX_SIGN_STORE=$RUNNER_TEMP/dev-signing.jks" >> "$GITHUB_ENV"
-          echo "NX_SIGN_ALIAS=${KEY_ALIAS:-peanuts}" >> "$GITHUB_ENV"
-          echo "NX_SIGN_PASS=${KEY_PASS}" >> "$GITHUB_ENV"
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/dev-signing.jks"
+            echo "NX_SIGN_STORE=$RUNNER_TEMP/dev-signing.jks" >> "$GITHUB_ENV"
+            echo "NX_SIGN_ALIAS=${KEY_ALIAS:-peanuts}" >> "$GITHUB_ENV"
+            echo "NX_SIGN_PASS=${KEY_PASS}" >> "$GITHUB_ENV"
+          fi
 
       - name: Build APK
         env:
