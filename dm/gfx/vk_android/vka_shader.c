@@ -530,6 +530,8 @@ static void pvr_relaxed_precision(uint64_t key, uint32_t **words, size_t *bytes)
     if (!mode) return;
     if (mode == 2 && key != 0x3be95ee5087724c5ULL && key != 0xfa3842a1714385d7ULL &&
         key != 0x73f1192ee209ab42ULL && key != 0x65ef28e5be8fae46ULL) return;
+    if (mode == 3 && key != 0xd3a4873b6eca74e9ULL && key != 0x1b7a33a867bfa797ULL) return;
+    if (mode == 4 && key != 0x1deaa6bf3c98f1f3ULL && key != 0x2b8863c5e8ac8c3aULL && key != 0xa6ca40d3f19c4b34ULL) return;
     uint32_t *w = *words; size_t nw = *bytes / 4;
     if (nw < 5) return;
     uint32_t f32_ty = 0, fvec[4] = {0}; int nfv = 0;
