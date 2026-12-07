@@ -505,6 +505,62 @@ void vka_rp_end(void) {
             VLOG("[diag] peek light_out raw hut=%#x tree=%#x char=%#x", u[0], u[1], u[2]);
         }
     }
+    if (getenv("PN_PVRC_BOTW_PEEK") && R.full_w == 1024 && R.full_h == 576 && R.nci >= 6 && R.cf[0] == 37 && R.cf[1] == 43) {
+        static uint8_t *bptr; static uint64_t bframe; static int bdone;
+        if (!bptr && vka_frame() >= 850) {
+            VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE;
+            VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 128, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+            if (vk.vkCreateBuffer(V.dev, &bci, NULL, &buf) == VK_SUCCESS) {
+                VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, buf, &mr);
+                VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
+                if (vk.vkAllocateMemory(V.dev, &mai, NULL, &mem) == VK_SUCCESS && vk.vkBindBufferMemory(V.dev, buf, mem, 0) == VK_SUCCESS && vk.vkMapMemory(V.dev, mem, 0, 128, 0, (void **)&bptr) == VK_SUCCESS) {
+                    bframe = vka_frame();
+                    VkBufferImageCopy rg[4] = {
+                        {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {390, 200, 0}, {1, 1, 1}},
+                        {4, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {512, 370, 0}, {1, 1, 1}},
+                        {8, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {300, 460, 0}, {1, 1, 1}},
+                        {12, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {150, 100, 0}, {1, 1, 1}},
+                    };
+                    for (int ci = 0; ci < 6; ci++) {
+                        for (int ri = 0; ri < 4; ri++) rg[ri].bufferOffset = (VkDeviceSize)(ci * 16 + ri * 4);
+                        vk.vkCmdCopyImageToBuffer(g_cb, R.cim[ci]->img, VK_IMAGE_LAYOUT_GENERAL, buf, 4, rg);
+                    }
+                }
+            }
+        } else if (bptr && !bdone && vka_frame() >= bframe + 10) {
+            bdone = 1;
+            for (int ci = 0; ci < 6; ci++) {
+                uint8_t *q = bptr + ci * 16;
+                VLOG("[diag] botw_gb c%d tree=(%u,%u,%u,%u) link=(%u,%u,%u,%u) grass=(%u,%u,%u,%u) sky=(%u,%u,%u,%u)", ci,
+                     q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15]);
+            }
+        }
+    }
+    if (getenv("PN_PVRC_BOTW_PEEK") && R.full_w == 1024 && R.full_h == 576 && R.nci == 1 && R.cf[0] == 122) {
+        static uint8_t *blptr; static uint64_t blframe; static int bldone;
+        if (!blptr && vka_frame() >= 850) {
+            VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE;
+            VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 64, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+            if (vk.vkCreateBuffer(V.dev, &bci, NULL, &buf) == VK_SUCCESS) {
+                VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, buf, &mr);
+                VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
+                if (vk.vkAllocateMemory(V.dev, &mai, NULL, &mem) == VK_SUCCESS && vk.vkBindBufferMemory(V.dev, buf, mem, 0) == VK_SUCCESS && vk.vkMapMemory(V.dev, mem, 0, 64, 0, (void **)&blptr) == VK_SUCCESS) {
+                    blframe = vka_frame();
+                    VkBufferImageCopy rg[4] = {
+                        {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {390, 200, 0}, {1, 1, 1}},
+                        {4, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {512, 370, 0}, {1, 1, 1}},
+                        {8, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {300, 460, 0}, {1, 1, 1}},
+                        {12, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {150, 100, 0}, {1, 1, 1}},
+                    };
+                    vk.vkCmdCopyImageToBuffer(g_cb, R.cim[0]->img, VK_IMAGE_LAYOUT_GENERAL, buf, 4, rg);
+                }
+            }
+        } else if (blptr && !bldone && vka_frame() >= blframe + 10) {
+            bldone = 1;
+            uint32_t *u = (uint32_t *)blptr;
+            VLOG("[diag] botw_light raw tree=%#x link=%#x grass=%#x sky=%#x", u[0], u[1], u[2], u[3]);
+        }
+    }
     bcrt_flush();        // block-compressed targets drawn through shadows: their blocks back (bcrt_attach)
     // PEANUTS begin: queue BC alias sync for colour targets using the pass's exact dirty write box (or full if cleared/unbounded)
     for (int i = 0; i < R.nci; i++) {
