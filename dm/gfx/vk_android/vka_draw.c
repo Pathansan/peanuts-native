@@ -881,7 +881,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
             for (int i = 0; !any_load && i < n; i++) if (ca[i].imageView && ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) any_load = 1;
             if (!any_load) { /* already cleared */ }
             else if (R.rsc || !full_prim || !fs) { if (tbdr_log) g_tbdr.r_prim++; }
-            else if (!(fs->e->flags & DMSH_VK_F_EARLY_Z)) { if (tbdr_log) g_tbdr.r_ez++; }
+            else if (!fs->no_kill) { if (tbdr_log) g_tbdr.r_ez++; }
             else if ((fs->e->flags & DMSH_VK_F_ALPHA_TEST) && d->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS) { if (tbdr_log) g_tbdr.r_at++; }
             else if (!d->has_vp) { if (tbdr_log) g_tbdr.r_vpsc++; }
             else {
@@ -915,6 +915,9 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
                 }
             }
         }
+        for (int i = 0; i < n; i++) if (ca[i].imageView && s_im[i] && ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) s_im[i]->ever_loaded |= 4;
+        if (dp && s_im[8] && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) s_im[8]->ever_loaded |= 1;
+        if (sp && s_im[8] && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) s_im[8]->ever_loaded |= 2;
         if (VKA_ENV("DM_VK_TBDR_STORE_DC", 0)) {
             uint32_t cand = 0;
             for (int i = 0; i < n; i++) if (ca[i].imageView && s_im[i]) cand |= 1u << i;
@@ -922,6 +925,11 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
             if (sp && s_im[8]) cand |= 1u << 9;
             if (cand) {
                 uint32_t sdc = vka_exec_store_dc(s_im, cand);
+                if (s_im[8] && s_im[8]->store_warm >= 2 && !s_im[8]->ever_read) {
+                    if (dp && !(s_im[8]->ever_loaded & 1)) sdc |= 1u << 8;
+                    if (sp && !(s_im[8]->ever_loaded & 2)) sdc |= 1u << 9;
+                }
+                if (s_im[8] && s_im[8]->store_warm < 2) s_im[8]->store_warm++;
                 store_dc |= sdc;
                 for (int i = 0; i < n; i++) if (sdc >> i & 1) ca[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
                 if (dp && (sdc >> 8 & 1)) da.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;

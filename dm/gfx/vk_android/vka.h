@@ -367,6 +367,8 @@ typedef struct vka_img {
     uint64_t rb_gen, rb_fence, rb_pgen, rb_pfence, rb_frame; uint8_t rb_rt, rb_redrawn, rb_pok, rb_srgb; uint16_t rb_holds;
     uint32_t smap_n;   // PEANUTS: its entries in the serial map (vka_smap.h vksm_del_im), under g_tmu
     uint8_t ever_read; // PEANUTS: set on any sampled/image/copy/acquire read (TBDR STORE_OP_DONT_CARE lookahead)
+    uint8_t ever_loaded; // PEANUTS: bit 0=depth, 1=stencil, 2=color ever opened with LOAD_OP_LOAD
+    uint8_t store_warm;  // PEANUTS: warmup pass count (0..2) before trusting !ever_read && !ever_loaded
 } vka_img;
 // PEANUTS begin: resolution scale (DM_RES_SCALE, restart only): vka_resscale.h the arithmetic, vka_resscale.inc (in vka_tex.c) the images and what the rest is for
 #include "vka_resscale.h"
@@ -569,6 +571,7 @@ typedef struct vka_shader {
     vkrs_fb rs_fb;                      // PEANUTS: the 2D textures it fetches from or sizes by pixel (vkrs_spv_scan, #703): the ones rs_fetch_fix brings to one scale
     vkid_tab idecl;                     // PEANUTS: its set 0 shader images that declare a format (vka_imgdecl.h): viewed in that format (vka_draw.c)
     uint8_t rs_fetch;                   // PEANUTS: it reads the support buffer's render_scale[1 + i] (a fetch by pixel or a size query of a 2D texture: vka_resscale.h vkrs_spv_scan), read only while DM_RES_SCALE is on
+    uint8_t no_kill;                    // PEANUTS: FS has no OpKill/OpDemote/OpTerminateInvocation (TBDR LOAD_OP_DONT_CARE)
 } vka_shader;
 // An instanced variant's key (vka_draw.c's instanced runs): its base shader's key XOR this. It is no key of the shader library, and the variant depends on the uniform
 // binding it was made for, which a pipeline key does not record: the prewarm list records the base key and the binding instead (pwrec.inst)
