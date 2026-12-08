@@ -747,7 +747,7 @@ static inline void rs_sc(const p_scissor *sc, int rsc, int64_t *x0, int64_t *y0,
 }
 // PEANUTS end
 // Opens the pass over the bound targets: 0 = it cannot (no target can be an attachment), logged
-static struct { uint64_t f0; uint32_t passes, c_load, c_clear, c_ldc, c_sdc, d_load, d_clear, d_ldc, d_sdc, chunk_splits; } g_tbdr;
+static struct { uint64_t f0; uint32_t passes, c_load, c_clear, c_ldc, c_sdc, d_load, d_clear, d_ldc, d_sdc, chunk_splits, r_prim, r_ez, r_at, r_vpsc, r_blend, r_mask, r_df; } g_tbdr;
 void vka_tbdr_note_chunk_split(void) { g_tbdr.chunk_splits++; }
 static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has_sc, const vka_dstate *d, int same_targets, const vka_shader *fs, int full_prim) {   // PEANUTS(upstream-candidate): share the draw's target comparison
     if (R.on) { if (!g_pass_keep || (same_targets && (!R.rast_discard || d->rast_discard) && rp_area_fits(sc, has_sc, d, rt, has_rt))) return 1; vka_rp_end(); }   // PEANUTS(upstream-candidate): different targets end the pass at their first draw
@@ -875,31 +875,43 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         if (dp) { load_dc |= 1u << 8; store_dc |= 1u << 8; }
         if (sp) { load_dc |= 1u << 9; store_dc |= 1u << 9; }
     } else {
-        if (VKA_ENV("DM_VK_TBDR_LOAD_DC", 0) && !R.rsc && full_prim && fs && (fs->e->flags & DMSH_VK_F_EARLY_Z) &&
-            (!(fs->e->flags & DMSH_VK_F_ALPHA_TEST) || d->color.alpha_func == NVN_ALPHA_FUNC_ALWAYS) && d->has_vp) {
-            float vx0 = fminf(d->vp[0][0], d->vp[0][0] + d->vp[0][2]), vy0 = fminf(d->vp[0][1], d->vp[0][1] + d->vp[0][3]);
-            float vx1 = vx0 + fabsf(d->vp[0][2]), vy1 = vy0 + fabsf(d->vp[0][3]);
-            int sc_ok = !has_sc;
-            if (has_sc) {
-                int64_t sx0, sy0, sx1, sy1; rs_sc(sc, R.rsc, &sx0, &sy0, &sx1, &sy1);
-                sc_ok = sx0 <= (int64_t)R.area.offset.x && sy0 <= (int64_t)R.area.offset.y &&
-                        sx1 >= (int64_t)R.area.offset.x + R.area.extent.width && sy1 >= (int64_t)R.area.offset.y + R.area.extent.height;
-            }
-            if (sc_ok && vx0 <= (float)R.area.offset.x && vy0 <= (float)R.area.offset.y &&
-                vx1 >= (float)(R.area.offset.x + R.area.extent.width) && vy1 >= (float)(R.area.offset.y + R.area.extent.height)) {
-                for (int i = 0; i < n; i++) {
-                    if (ca[i].imageView && ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && (fs->e->fout_mask >> i & 1) &&
-                        !(d->color.blend_en >> i & 1) && d->color.logic_op == NVN_LOGIC_OP_COPY && ((d->chmask.mask >> (4 * i)) & 0xf) == 0xf) {
+        int tbdr_log = VKA_ENV("DM_VK_TBDR_LOG", 0);
+        if (VKA_ENV("DM_VK_TBDR_LOAD_DC", 0)) {
+            int any_load = (dp && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) || (sp && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
+            for (int i = 0; !any_load && i < n; i++) if (ca[i].imageView && ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) any_load = 1;
+            if (!any_load) { /* already cleared */ }
+            else if (R.rsc || !full_prim || !fs) { if (tbdr_log) g_tbdr.r_prim++; }
+            else if (!(fs->e->flags & DMSH_VK_F_EARLY_Z)) { if (tbdr_log) g_tbdr.r_ez++; }
+            else if ((fs->e->flags & DMSH_VK_F_ALPHA_TEST) && d->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS) { if (tbdr_log) g_tbdr.r_at++; }
+            else if (!d->has_vp) { if (tbdr_log) g_tbdr.r_vpsc++; }
+            else {
+                float vx0 = fminf(d->vp[0][0], d->vp[0][0] + d->vp[0][2]), vy0 = fminf(d->vp[0][1], d->vp[0][1] + d->vp[0][3]);
+                float vx1 = vx0 + fabsf(d->vp[0][2]), vy1 = vy0 + fabsf(d->vp[0][3]);
+                int sc_ok = !has_sc;
+                if (has_sc) {
+                    int64_t sx0, sy0, sx1, sy1; rs_sc(sc, R.rsc, &sx0, &sy0, &sx1, &sy1);
+                    sc_ok = sx0 <= (int64_t)R.area.offset.x && sy0 <= (int64_t)R.area.offset.y &&
+                            sx1 >= (int64_t)R.area.offset.x + R.area.extent.width && sy1 >= (int64_t)R.area.offset.y + R.area.extent.height;
+                }
+                if (!sc_ok || vx0 > (float)R.area.offset.x || vy0 > (float)R.area.offset.y ||
+                    vx1 < (float)(R.area.offset.x + R.area.extent.width) || vy1 < (float)(R.area.offset.y + R.area.extent.height)) {
+                    if (tbdr_log) g_tbdr.r_vpsc++;
+                } else {
+                    for (int i = 0; i < n; i++) {
+                        if (!ca[i].imageView || ca[i].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD || !(fs->e->fout_mask >> i & 1)) continue;
+                        if ((d->color.blend_en >> i & 1) || d->color.logic_op != NVN_LOGIC_OP_COPY) { if (tbdr_log) g_tbdr.r_blend++; continue; }
+                        if (((d->chmask.mask >> (4 * i)) & 0xf) != 0xf) { if (tbdr_log) g_tbdr.r_mask++; continue; }
                         load_dc |= 1u << i; ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
                     }
-                }
-                if (dp && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && d->ds.dt && d->ds.dw && d->ds.df == NVN_DEPTH_FUNC_ALWAYS) {
-                    load_dc |= 1u << 8; da.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-                }
-                if (sp && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && d->ds.st && d->ds.sf_f == NVN_STENCIL_FUNC_ALWAYS &&
-                    d->ds.zpass_f == NVN_STENCIL_OP_REPLACE && (d->st_wmask[0] & 0xff) == 0xff &&
-                    (d->poly.cull != NVN_FACE_NONE || (d->ds.sf_b == NVN_STENCIL_FUNC_ALWAYS && d->ds.zpass_b == NVN_STENCIL_OP_REPLACE && (d->st_wmask[1] & 0xff) == 0xff))) {
-                    load_dc |= 1u << 9; sa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                    if (dp && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
+                        if (d->ds.dt && d->ds.dw && d->ds.df == NVN_DEPTH_FUNC_ALWAYS) { load_dc |= 1u << 8; da.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; }
+                        else if (tbdr_log) g_tbdr.r_df++;
+                    }
+                    if (sp && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && d->ds.st && d->ds.sf_f == NVN_STENCIL_FUNC_ALWAYS &&
+                        d->ds.zpass_f == NVN_STENCIL_OP_REPLACE && (d->st_wmask[0] & 0xff) == 0xff &&
+                        (d->poly.cull != NVN_FACE_NONE || (d->ds.sf_b == NVN_STENCIL_FUNC_ALWAYS && d->ds.zpass_b == NVN_STENCIL_OP_REPLACE && (d->st_wmask[1] & 0xff) == 0xff))) {
+                        load_dc |= 1u << 9; sa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                    }
                 }
             }
         }
@@ -936,9 +948,10 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
             if (ds == VK_ATTACHMENT_STORE_OP_DONT_CARE) g_tbdr.d_sdc++;
         }
         if (fr >= g_tbdr.f0 + 60) {
-            VLOG("tbdr stats (%llu frames): passes=%u color(L=%u C=%u DC=%u storeDC=%u) depth(L=%u C=%u DC=%u storeDC=%u) chunk_splits=%u",
+            VLOG("tbdr stats (%llu frames): passes=%u color(L=%u C=%u DC=%u storeDC=%u) depth(L=%u C=%u DC=%u storeDC=%u) chunk_splits=%u rej(prim=%u ez=%u at=%u vpsc=%u blend=%u mask=%u df=%u)",
                  (unsigned long long)(fr - g_tbdr.f0), g_tbdr.passes, g_tbdr.c_load, g_tbdr.c_clear, g_tbdr.c_ldc, g_tbdr.c_sdc,
-                 g_tbdr.d_load, g_tbdr.d_clear, g_tbdr.d_ldc, g_tbdr.d_sdc, g_tbdr.chunk_splits);
+                 g_tbdr.d_load, g_tbdr.d_clear, g_tbdr.d_ldc, g_tbdr.d_sdc, g_tbdr.chunk_splits,
+                 g_tbdr.r_prim, g_tbdr.r_ez, g_tbdr.r_at, g_tbdr.r_vpsc, g_tbdr.r_blend, g_tbdr.r_mask, g_tbdr.r_df);
             memset(&g_tbdr, 0, sizeof g_tbdr); g_tbdr.f0 = fr;
         }
     }
@@ -3362,7 +3375,9 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         int on = R.on; vka_rp_end(); (void)on;
         vka_nan_inputs(g_cb, ims, bs, ts, m, tstats);
     }
-    int full_prim = dw && !dw->mdi_cnt && !dw->ind && dw->count >= 3 && dw->count <= 6 && !di && !mesh && !sh[2] && !sh[3] && !sh[4];
+    int full_prim = !mesh && !sh[2] && !sh[3] && !sh[4] &&
+                    ((dw && !dw->mdi_cnt && !dw->ind && dw->count >= 3 && dw->count <= 6) ||
+                     (di && !di->mdi_cnt && !di->ind && di->count >= 3 && di->count <= 6));
     if (!rp_begin(rt, has_rt, sc, has_sc, d, same_targets, sh[1], full_prim)) { g_skipped++; return; }   // PEANUTS(upstream-candidate): reuse the target comparison
     if ((R.df || R.sf) && !R.dread && depth_checked_pass != vka_n_rp && depth_sampled(sh, d)) {   // PEANUTS(upstream-candidate): a new pass needs its own scan
         vka_dread_act act = vka_dloop_action(1, depth_writes_d(d), V.fb_loop, VKA_ENV("DM_VK_DLOOP_KEEP", 0));   // PEANUTS: R.dloop / DM_VK_DLOOP_KEEP
