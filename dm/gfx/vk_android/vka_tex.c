@@ -1592,11 +1592,12 @@ static void upload_sparse_parts(vka_img *im, VkCommandBuffer cb, uint64_t gen, u
                     if (nvn_deswizzle_rows(d, lv, ly, (const uint8_t *)((uintptr_t)part - (uintptr_t)so), dst - (size_t)y0 * pitch, pitch, y0, y1)) {
                         VRED_ONCE("texture serial %llu format %#x target %d: no CPU deswizzle", (unsigned long long)im->serial, d->format, d->target); goto out; }
                     if (use_gpu) bc_gpu_record(cb, f->dec, &src_s, gsz, &s, sz, w, ph, dz, bx, y1 - y0, hw, (size_t)(y1 - y0) * pitch, hslice);
-                    else if (f->dec) pn_bc_decode_slices(f->dec, gtmp, s.ptr, (size_t)(y1 - y0) * pitch, px_out ? hslice : (size_t)(y1 - y0) * pitch, w, ph, dz);
+                    else if (f->dec) pn_bc_decode_slices(f->dec, gtmp, s.ptr, (size_t)(y1 - y0) * pitch, px_out ? (size_t)w * ph * f->bpb : (size_t)(y1 - y0) * pitch, w, ph, dz);
                     up += sz;
                 }
-                VkBufferImageCopy c = {s.off, px_out ? hw : bx * f->bw, px_out ? ph : (y1 - y0) * f->bh, {im->aspect, i, ly, 1}, {0, (int32_t)py0, 0}, {w, ph, dz}};
-                if (rt) copy_bound(im, cb, &s, i, ly, w, h, px_out ? (size_t)hw * f->bpb : pitch, px_out ? band_rows * gbh : band_rows, k, k1, px_out ? py0 : y0);   // only the bound tiles (an unbound one takes no write)
+                uint32_t row_w = use_gpu ? hw : w;
+                VkBufferImageCopy c = {s.off, px_out ? row_w : bx * f->bw, px_out ? ph : (y1 - y0) * f->bh, {im->aspect, i, ly, 1}, {0, (int32_t)py0, 0}, {w, ph, dz}};
+                if (rt) copy_bound(im, cb, &s, i, ly, w, h, px_out ? (size_t)row_w * f->bpb : pitch, px_out ? band_rows * gbh : band_rows, k, k1, px_out ? py0 : y0);   // only the bound tiles (an unbound one takes no write)
                 else vk.vkCmdCopyBufferToImage(cb, s.buf, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
                 cb = vka_up_point(cb);
             }
@@ -2850,11 +2851,12 @@ static void upload_(vka_img *im, const tex_t *t, VkCommandBuffer cb, uint64_t *n
             vka_span src_s = {0};
             int row_gpu = use_gpu && vka_scratch(gpiece, bc_gpu_align(), &src_s);
             uint8_t *dst = row_gpu ? src_s.ptr : (f->dec ? pn_bc_ensure(&part, &part_cap, gpiece) : s.ptr);
-            if (!dst) return;
+            if (!dst) { free(part); return; }
             if (linear) { size_t st = im->d.stride ? im->d.stride : d->stride ? d->stride : gpitch; for (uint32_t y = 0; y < by; y++) memcpy(dst + y * gpitch, src + y * st, gpitch); }
             else if (nvn_deswizzle(d, lv + im->base, ly, src, dst, gpitch)) { VRED_ONCE("texture serial %llu format %#x target %d: no CPU deswizzle", (unsigned long long)t->serial, d->format, d->target); free(part); return; }   // (image level lv is texture level lv + base: a soft texture's; a sparse pool's go above)
+            uint32_t row_w = row_gpu ? hw : w;
             if (row_gpu) bc_gpu_record(cb, f->dec, &src_s, gpiece, &s, piece, w, h, z, bx, by, hw, gpitch * by, hpitch * h);
-            else if (f->dec) pn_bc_decode_slices(f->dec, dst, s.ptr, gpitch * by, px_out ? hpitch * h : gpitch * by, w, h, z);
+            else if (f->dec) pn_bc_decode_slices(f->dec, dst, s.ptr, gpitch * by, px_out ? (size_t)w * f->bpb * h : gpitch * by, w, h, z);
             if (d->format >= 0x79 && d->format <= 0x94 && vka_nan_on()) {   // DM_VK_NANSCAN: all-zero blocks of ASTC textures (an all-zero ASTC block is an error block)
                 uint64_t zb = 0, nb = piece / 16; for (uint64_t k = 0; k < nb; k++) if (!mem_any(s.ptr + 16 * k, 16)) zb++;
                 const char *dm = getenv("DM_VK_NANSCAN_DUMP"); static _Atomic int nd;   // <format>x<w>: level 0 of such textures written to DM_TEMP (diagnostic, at most 64)
@@ -2864,7 +2866,7 @@ static void upload_(vka_img *im, const tex_t *t, VkCommandBuffer cb, uint64_t *n
                 }
                 static _Atomic int nz; if (zb && atomic_fetch_add(&nz, 1) < 64) VLOG("NaN scan: upload of serial %llu format %#x level %u layer %u: %llu of %llu blocks all zero (storage %p)", (unsigned long long)t->serial, d->format, lv, ly, (unsigned long long)zb, (unsigned long long)nb, (const void *)t->mem);
             }
-            VkBufferImageCopy c = {s.off, px_out ? hw : bx * f->bw, px_out ? h : by * f->bh, {im->aspect, lv, ly, 1}, {0, 0, 0}, {w, h, z}};
+            VkBufferImageCopy c = {s.off, px_out ? row_w : bx * f->bw, px_out ? h : by * f->bh, {im->aspect, lv, ly, 1}, {0, 0, 0}, {w, h, z}};
             vk.vkCmdCopyBufferToImage(cb, s.buf, im->img, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
             bytes += piece;
             if (!(cb = vka_up_point(cb))) { free(part); *nbytes = bytes; return; }
