@@ -747,10 +747,12 @@ static inline void rs_sc(const p_scissor *sc, int rsc, int64_t *x0, int64_t *y0,
 }
 // PEANUTS end
 // Opens the pass over the bound targets: 0 = it cannot (no target can be an attachment), logged
-static struct { uint64_t f0; uint32_t passes, c_load, c_clear, c_ldc, c_sdc, d_load, d_clear, d_ldc, d_sdc, chunk_splits, r_prim, r_ez, r_at, r_vpsc, r_blend, r_mask, r_df; } g_tbdr;
+static struct { uint64_t f0; uint32_t passes, c_load, c_clear, c_ldc, c_sdc, d_load, d_clear, d_ldc, d_sdc, chunk_splits, r_prim, r_ez, r_ez_at, r_at, r_vpsc, r_blend, r_mask, r_df, end_r[10], op_k[7]; } g_tbdr;
 void vka_tbdr_note_chunk_split(void) { g_tbdr.chunk_splits++; }
+void vka_tbdr_end(int reason) { if (R.on && reason >= 0 && reason < 10) g_tbdr.end_r[reason]++; }
+void vka_tbdr_op(int kind) { if (kind >= 0 && kind < 7) g_tbdr.op_k[kind]++; }
 static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has_sc, const vka_dstate *d, int same_targets, const vka_shader *fs, int full_prim) {   // PEANUTS(upstream-candidate): share the draw's target comparison
-    if (R.on) { if (!g_pass_keep || (same_targets && (!R.rast_discard || d->rast_discard) && rp_area_fits(sc, has_sc, d, rt, has_rt))) return 1; vka_rp_end(); }   // PEANUTS(upstream-candidate): different targets end the pass at their first draw
+    if (R.on) { if (!g_pass_keep || (same_targets && (!R.rast_discard || d->rast_discard) && rp_area_fits(sc, has_sc, d, rt, has_rt))) return 1; vka_tbdr_end(0); vka_rp_end(); }   // PEANUTS(upstream-candidate): different targets end the pass at their first draw
     if (PC.n && !rt_same(rt, has_rt, &PC.rt, 1)) pc_flush();                             // clears of other targets: done before
     // PEANUTS begin: the targets at one scale before the pass is laid out over them (DM_RES_SCALE)
     int rs = vka_rs_on() ? vka_rp_rs(rt, has_rt) : 0;
@@ -881,7 +883,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
             for (int i = 0; !any_load && i < n; i++) if (ca[i].imageView && ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) any_load = 1;
             if (!any_load) { /* already cleared */ }
             else if (R.rsc || !full_prim || !fs) { if (tbdr_log) g_tbdr.r_prim++; }
-            else if (!fs->no_kill) { if (tbdr_log) g_tbdr.r_ez++; }
+            else if (!fs->no_kill) { if (tbdr_log) { if (fs->e->flags & DMSH_VK_F_ALPHA_TEST) g_tbdr.r_ez_at++; else g_tbdr.r_ez++; } }
             else if ((fs->e->flags & DMSH_VK_F_ALPHA_TEST) && d->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS) { if (tbdr_log) g_tbdr.r_at++; }
             else if (!d->has_vp) { if (tbdr_log) g_tbdr.r_vpsc++; }
             else {
@@ -956,10 +958,13 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
             if (ds == VK_ATTACHMENT_STORE_OP_DONT_CARE) g_tbdr.d_sdc++;
         }
         if (fr >= g_tbdr.f0 + 60) {
-            VLOG("tbdr stats (%llu frames): passes=%u color(L=%u C=%u DC=%u storeDC=%u) depth(L=%u C=%u DC=%u storeDC=%u) chunk_splits=%u rej(prim=%u ez=%u at=%u vpsc=%u blend=%u mask=%u df=%u)",
+            VLOG("tbdr stats (%llu frames): passes=%u color(L=%u C=%u DC=%u storeDC=%u) depth(L=%u C=%u DC=%u storeDC=%u) chunk_splits=%u rej(prim=%u ez=%u ez_at=%u at=%u vpsc=%u blend=%u mask=%u df=%u) end(rt=%u bh=%u ub=%u dl=%u im=%u ch=%u cl=%u br=%u st=%u oth=%u) ops(cc=%u ccm=%u cds=%u ctex=%u b2t=%u t2b=%u t2t=%u)",
                  (unsigned long long)(fr - g_tbdr.f0), g_tbdr.passes, g_tbdr.c_load, g_tbdr.c_clear, g_tbdr.c_ldc, g_tbdr.c_sdc,
                  g_tbdr.d_load, g_tbdr.d_clear, g_tbdr.d_ldc, g_tbdr.d_sdc, g_tbdr.chunk_splits,
-                 g_tbdr.r_prim, g_tbdr.r_ez, g_tbdr.r_at, g_tbdr.r_vpsc, g_tbdr.r_blend, g_tbdr.r_mask, g_tbdr.r_df);
+                 g_tbdr.r_prim, g_tbdr.r_ez, g_tbdr.r_ez_at, g_tbdr.r_at, g_tbdr.r_vpsc, g_tbdr.r_blend, g_tbdr.r_mask, g_tbdr.r_df,
+                 g_tbdr.end_r[0], g_tbdr.end_r[1], g_tbdr.end_r[2], g_tbdr.end_r[3], g_tbdr.end_r[4],
+                 g_tbdr.end_r[5], g_tbdr.end_r[6], g_tbdr.end_r[7], g_tbdr.end_r[8], g_tbdr.end_r[9],
+                 g_tbdr.op_k[0], g_tbdr.op_k[1], g_tbdr.op_k[2], g_tbdr.op_k[3], g_tbdr.op_k[4], g_tbdr.op_k[5], g_tbdr.op_k[6]);
             memset(&g_tbdr, 0, sizeof g_tbdr); g_tbdr.f0 = fr;
         }
     }
@@ -1071,7 +1076,7 @@ int vka_rp_split_ok(const p_set_rt *rt, int has_rt) { return R.on ? !rt_same(rt,
 void vka_draw_cb_switch(VkCommandBuffer cb) { g_cb = cb; vka_dyn_invalidate(); }   // the submission goes on in another command buffer (vka_exec.c chunk): its bound state is gone
 // Before a clear of these targets records anything (vka_tex_get may record a first upload): a pass over other targets ends, pending clears of other targets are done
 void vka_rp_prep_clear(const p_set_rt *rt, int has_rt) {
-    if (R.on) { if (!rt_same(rt, has_rt, &R.rt, R.has_rt)) vka_rp_end(); }
+    if (R.on) { if (!rt_same(rt, has_rt, &R.rt, R.has_rt)) { vka_tbdr_end(0); vka_rp_end(); } }
     else if (PC.n && !rt_same(rt, has_rt, &PC.rt, 1)) pc_flush();
 }
 // A clear of one of the bound targets (colour index ci, or depth / stencil when ci < 0) inside the render pass: an open pass over the same targets takes it as
@@ -2422,7 +2427,7 @@ static void bc_sync_reads(vka_shader *const sh[VKA_NSTAGE], int keep_pass, const
     if (!vka_tex_bc_sync_any_pending()) return;
     int n = bc_sync_sampled_ids(sh, g_bc_sampled_ids);
     if (!vka_tex_bc_sync_reads_pending(g_bc_sampled_ids, n, R.cim, keep_pass && R.on ? R.nci : 0)) return;
-    if (R.on) vka_rp_end();   // finish writes to an alias before copying it for this compressed read
+    if (R.on) { vka_tbdr_end(4); vka_rp_end(); }   // finish writes to an alias before copying it for this compressed read
     vka_tex_bc_sync_flush_reads(g_cb, g_bc_sampled_ids, n, NULL, 0, where);
 }
 // PEANUTS end
@@ -3243,7 +3248,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         if (sh[1] && (sh[1]->e->flags & DMSH_VK_F_MESH_PRIM)) SKIP("pixel shader %016llx reads per-primitive mesh outputs and is drawn with a vertex shader: skipped", (unsigned long long)sh[1]->key);
         // PEANUTS: transform feedback is captured where it can be (vka_tf.c): the draw then takes the vertex shader's capture variant. Where it cannot (the reason is
         // logged once there), the draw is made as before: skipped under rasterizer discard, else drawn without capture
-        if (!d->tf_on && vka_tf_pending()) vka_rp_end();
+        if (!d->tf_on && vka_tf_pending()) { vka_tbdr_end(9); vka_rp_end(); }
         if (d->tf_on && !g_pp_side) { vka_shader *tv = vka_tf_capture(sh, d, dw, di); if (tv) { sh[0] = tv; tfc = 1; } }
         if (d->rast_discard && d->tf_on && !tfc) SKIP("transform feedback not captured (the reason is logged once, above): the draw is skipped");
         if (d->tf_on && !tfc) VRED_ONCE("transform feedback not captured (the reason is logged once, above): the draw is drawn without capture");
@@ -3339,16 +3344,16 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     int images_pending = make_images(d, sh, 1);
     if (images_pending || vka_tex_bc_sync_any_pending()) {
         if (images_pending && make_sampled_images(sh, 1)) {   // (none without images_pending: make_images' test covers these bindings)
-            if (R.on) vka_rp_end();   // sampled images that need first-use work are prepared outside the pass
+            if (R.on) { vka_tbdr_end(4); vka_rp_end(); }   // sampled images that need first-use work are prepared outside the pass
             make_sampled_images(sh, 0);
         }
         bc_sync_reads(sh, !images_pending && rp_keeps(rt, has_rt, sc, has_sc, d), "draw sampled texture");   // (images_pending: the pass ends below anyway, so its targets are copied too)
     }
-    if (images_pending) { vka_rp_end(); make_images(d, sh, 0); }
+    if (images_pending) { vka_tbdr_end(4); vka_rp_end(); make_images(d, sh, 0); }
     // PEANUTS end
     if (vka_rs_on()) rs_fetch_fix(sh, d);   // PEANUTS: DM_RES_SCALE: a shader that fetches by pixel sees its 2D textures at one scale
-    if (R.on && R.bar_pending && bar_hazard(sh, d)) { g_bar_late++; vka_rp_end(); }   // the game barrier taken inside the pass is needed here: the pass ends (its full barrier) first
-    if (R.on && UB.q.n && ub_hazard(d, sh, mesh, dw, di, mdi_n, mdi_st)) vka_rp_end();   // PEANUTS: bounded draw ranges
+    if (R.on && R.bar_pending && bar_hazard(sh, d)) { g_bar_late++; vka_tbdr_end(1); vka_rp_end(); }   // the game barrier taken inside the pass is needed here: the pass ends (its full barrier) first
+    if (R.on && UB.q.n && ub_hazard(d, sh, mesh, dw, di, mdi_n, mdi_st)) { vka_tbdr_end(2); vka_rp_end(); }   // PEANUTS: bounded draw ranges
     // PEANUTS(upstream-candidate) begin: reuse the attachment comparison and depth scan if the pass stays open
     int same_targets = R.on && rt_same(rt, has_rt, &R.rt, R.has_rt);
     uint64_t depth_checked_pass = UINT64_MAX;
@@ -3362,7 +3367,7 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         // PEANUTS begin: depth feedback loops kept in the pass (R.dloop / DM_VK_DLOOP_KEEP)
         int dw_d = depth_writes_d(d);
         int dw_ = depth_writes(d);
-        if ((ds && R.rt_cont) || (dw_ && R.dread)) vka_rp_end();
+        if ((ds && R.rt_cont) || (dw_ && R.dread)) { vka_tbdr_end(3); vka_rp_end(); }
         else {
             vka_dread_act act = vka_dloop_action(ds, dw_d, V.fb_loop, VKA_ENV("DM_VK_DLOOP_KEEP", 0));
             if (act == VKA_DREAD_MARK) R.dread = 1;
@@ -4199,7 +4204,7 @@ void vka_dobj_census(uint64_t frame) {
 void vka_dispatch(vka_dstate *d, const p_dispatch *dp) {
     if (!g_cb || !draws_on() || !statics()) { g_skipped++; return; }
     if (!d->inited) vka_dstate_reset(d);
-    vka_rp_end();
+    vka_tbdr_end(8); vka_rp_end();
     vka_shader *sh[VKA_NSTAGE] = {0}; unsigned bad = 0;
     if (!resolve(d->cprog, 5, &sh[5], &bad)) SKIP("dispatch skipped: no shader library");
     if (bad) { g_skipped++; g_skip_dev[VKS_SHADER]++; return; }

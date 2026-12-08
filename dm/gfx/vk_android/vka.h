@@ -667,6 +667,8 @@ int vka_state_op(vka_dstate *d, uint32_t op, const void *a);   // 1 = a state re
 // The render pass the draws of a submission go into: opened at a draw, closed by anything that is not a draw or state (vka_rp_end), and by a new SET_RT
 void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot);    // the slot's per-draw descriptor sets are free again (its last fence is done)
 void vka_rp_end(void);
+void vka_tbdr_end(int reason);   // 0=rt_diff,1=bar_haz,2=ub_haz,3=dloop,4=images,5=chunk,6=clear,7=barrier,8=state,9=other
+void vka_tbdr_op(int kind);      // 0=cc,1=cc_mask,2=cds,3=ctex,4=b2t,5=t2b,6=t2t
 void vka_rp_exec_pos(const uint8_t *p);   // PEANUTS: current op_hdr in vka_exec.c (TBDR STORE_OP_DONT_CARE lookahead)
 uint32_t vka_exec_store_dc(vka_img *const im[9], uint32_t cand_mask);   // PEANUTS: forward op_hdr scan for STORE_OP_DONT_CARE
 int vka_rp_split_ok(const p_set_rt *rt, int has_rt);
