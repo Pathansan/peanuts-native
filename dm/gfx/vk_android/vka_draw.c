@@ -320,7 +320,7 @@ int vka_classic_rp(void) {   // decided once, after the device is made (V.imagel
         if (on) VLOG("classic render passes (DM_VK_CLASSIC_RP)"); else if (want) VRED("classic render passes (DM_VK_CLASSIC_RP) need imagelessFramebuffer, which this device lacks: dynamic rendering"); }
     return on > 0;
 }
-typedef struct { VkFormat cf[8]; uint32_t n; VkFormat ds; uint32_t d, s, samples, clear; } rpkey;   // clear: bit i colour i, bit 8 depth, bit 9 stencil
+typedef struct { VkFormat cf[8]; uint32_t n; VkFormat ds; uint32_t d, s, samples, clear, load_dc, store_dc; } rpkey;   // clear: bit i colour i, bit 8 depth, bit 9 stencil; load_dc/store_dc: same bits for DONT_CARE
 // Every shape's render pass is kept for the run (the pipelines made against it hold no reference, but each pass begun with it does until its fence): the list grows, so a
 // shape past any cap never makes a new VkRenderPass per pass (the 256-entry array this was did, and leaked one at each)
 typedef struct { rpkey k; VkRenderPass rp; } rpent;
@@ -328,17 +328,22 @@ static rpent *g_rpc; static int g_nrpc, g_rpcap; static pthread_mutex_t g_rpmu =
 static VkRenderPass rp_obtain(const rpkey *k) {
     pthread_mutex_lock(&g_rpmu);
     for (int i = 0; i < g_nrpc; i++) if (!memcmp(&g_rpc[i].k, k, sizeof *k)) { VkRenderPass r = g_rpc[i].rp; pthread_mutex_unlock(&g_rpmu); return r; }
-    VkAttachmentDescription at[9]; VkAttachmentReference cr[8], dr; uint32_t na = 0; int dc = (k->clear >> 10) & 1;
+    VkAttachmentDescription at[9]; VkAttachmentReference cr[8], dr; uint32_t na = 0;
     VkSampleCountFlagBits sc = (VkSampleCountFlagBits)(k->samples ? k->samples : 1);
     for (uint32_t i = 0; i < k->n; i++) {
         if (k->cf[i] == VK_FORMAT_UNDEFINED) { cr[i] = (VkAttachmentReference){VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_GENERAL}; continue; }
-        at[na] = (VkAttachmentDescription){0, k->cf[i], sc, dc ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : (k->clear >> i & 1 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD), dc ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE,
+        VkAttachmentLoadOp lop = (k->clear >> i & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : (k->load_dc >> i & 1) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
+        VkAttachmentStoreOp sop = (k->store_dc >> i & 1) ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+        at[na] = (VkAttachmentDescription){0, k->cf[i], sc, lop, sop,
                                            VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL};
         cr[i] = (VkAttachmentReference){na++, VK_IMAGE_LAYOUT_GENERAL};
     }
     if (k->ds) {
-        at[na] = (VkAttachmentDescription){0, k->ds, sc, dc ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : (k->d && (k->clear >> 8 & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD), dc ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE,
-                                           dc ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : (k->s && (k->clear >> 9 & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD), dc ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL};
+        VkAttachmentLoadOp dlop = k->d && (k->clear >> 8 & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : (k->load_dc >> 8 & 1) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
+        VkAttachmentStoreOp dsop = (k->store_dc >> 8 & 1) ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+        VkAttachmentLoadOp slop = k->s && (k->clear >> 9 & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : (k->load_dc >> 9 & 1) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
+        VkAttachmentStoreOp ssop = (k->store_dc >> 9 & 1) ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+        at[na] = (VkAttachmentDescription){0, k->ds, sc, dlop, dsop, slop, ssop, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL};
         dr = (VkAttachmentReference){na++, VK_IMAGE_LAYOUT_GENERAL};
     }
     VkSubpassDescription sd = {0, VK_PIPELINE_BIND_POINT_GRAPHICS, 0, NULL, k->n, cr, NULL, k->ds ? &dr : NULL, 0, NULL};
@@ -742,7 +747,9 @@ static inline void rs_sc(const p_scissor *sc, int rsc, int64_t *x0, int64_t *y0,
 }
 // PEANUTS end
 // Opens the pass over the bound targets: 0 = it cannot (no target can be an attachment), logged
-static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has_sc, const vka_dstate *d, int same_targets) {   // PEANUTS(upstream-candidate): share the draw's target comparison
+static struct { uint64_t f0; uint32_t passes, c_load, c_clear, c_ldc, c_sdc, d_load, d_clear, d_ldc, d_sdc, chunk_splits; } g_tbdr;
+void vka_tbdr_note_chunk_split(void) { g_tbdr.chunk_splits++; }
+static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has_sc, const vka_dstate *d, int same_targets, const vka_shader *fs, int full_prim) {   // PEANUTS(upstream-candidate): share the draw's target comparison
     if (R.on) { if (!g_pass_keep || (same_targets && (!R.rast_discard || d->rast_discard) && rp_area_fits(sc, has_sc, d, rt, has_rt))) return 1; vka_rp_end(); }   // PEANUTS(upstream-candidate): different targets end the pass at their first draw
     if (PC.n && !rt_same(rt, has_rt, &PC.rt, 1)) pc_flush();                             // clears of other targets: done before
     // PEANUTS begin: the targets at one scale before the pass is laid out over them (DM_RES_SCALE)
@@ -862,6 +869,79 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         else vka_clear_outside(c);
     }
     if (sp) sp = &sa;
+    uint32_t load_dc = 0, store_dc = 0;
+    if (rd_only) {
+        for (int i = 0; i < n; i++) if (ca[i].imageView) { load_dc |= 1u << i; store_dc |= 1u << i; }
+        if (dp) { load_dc |= 1u << 8; store_dc |= 1u << 8; }
+        if (sp) { load_dc |= 1u << 9; store_dc |= 1u << 9; }
+    } else {
+        if (VKA_ENV("DM_VK_TBDR_LOAD_DC", 0) && !R.rsc && full_prim && fs && (fs->e->flags & DMSH_VK_F_EARLY_Z) &&
+            (!(fs->e->flags & DMSH_VK_F_ALPHA_TEST) || d->color.alpha_func == NVN_ALPHA_FUNC_ALWAYS) && d->has_vp) {
+            float vx0 = fminf(d->vp[0][0], d->vp[0][0] + d->vp[0][2]), vy0 = fminf(d->vp[0][1], d->vp[0][1] + d->vp[0][3]);
+            float vx1 = vx0 + fabsf(d->vp[0][2]), vy1 = vy0 + fabsf(d->vp[0][3]);
+            int sc_ok = !has_sc;
+            if (has_sc) {
+                int64_t sx0, sy0, sx1, sy1; rs_sc(sc, R.rsc, &sx0, &sy0, &sx1, &sy1);
+                sc_ok = sx0 <= (int64_t)R.area.offset.x && sy0 <= (int64_t)R.area.offset.y &&
+                        sx1 >= (int64_t)R.area.offset.x + R.area.extent.width && sy1 >= (int64_t)R.area.offset.y + R.area.extent.height;
+            }
+            if (sc_ok && vx0 <= (float)R.area.offset.x && vy0 <= (float)R.area.offset.y &&
+                vx1 >= (float)(R.area.offset.x + R.area.extent.width) && vy1 >= (float)(R.area.offset.y + R.area.extent.height)) {
+                for (int i = 0; i < n; i++) {
+                    if (ca[i].imageView && ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && (fs->e->fout_mask >> i & 1) &&
+                        !(d->color.blend_en >> i & 1) && d->color.logic_op == NVN_LOGIC_OP_COPY && ((d->chmask.mask >> (4 * i)) & 0xf) == 0xf) {
+                        load_dc |= 1u << i; ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                    }
+                }
+                if (dp && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && d->ds.dt && d->ds.dw && d->ds.df == NVN_DEPTH_FUNC_ALWAYS) {
+                    load_dc |= 1u << 8; da.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                }
+                if (sp && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && d->ds.st && d->ds.sf_f == NVN_STENCIL_FUNC_ALWAYS &&
+                    d->ds.zpass_f == NVN_STENCIL_OP_REPLACE && (d->st_wmask[0] & 0xff) == 0xff &&
+                    (d->poly.cull != NVN_FACE_NONE || (d->ds.sf_b == NVN_STENCIL_FUNC_ALWAYS && d->ds.zpass_b == NVN_STENCIL_OP_REPLACE && (d->st_wmask[1] & 0xff) == 0xff))) {
+                    load_dc |= 1u << 9; sa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                }
+            }
+        }
+        if (VKA_ENV("DM_VK_TBDR_STORE_DC", 0)) {
+            uint32_t cand = 0;
+            for (int i = 0; i < n; i++) if (ca[i].imageView && s_im[i]) cand |= 1u << i;
+            if (dp && s_im[8]) cand |= 1u << 8;
+            if (sp && s_im[8]) cand |= 1u << 9;
+            if (cand) {
+                uint32_t sdc = vka_exec_store_dc(s_im, cand);
+                store_dc |= sdc;
+                for (int i = 0; i < n; i++) if (sdc >> i & 1) ca[i].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                if (dp && (sdc >> 8 & 1)) da.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                if (sp && (sdc >> 9 & 1)) sa.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            }
+        }
+    }
+    if (VKA_ENV("DM_VK_TBDR_LOG", 0)) {
+        uint64_t vka_frame(void); uint64_t fr = vka_frame();
+        if (!g_tbdr.f0) g_tbdr.f0 = fr;
+        g_tbdr.passes++;
+        for (int i = 0; i < n; i++) if (ca[i].imageView) {
+            if (ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) g_tbdr.c_load++;
+            else if (ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) g_tbdr.c_clear++;
+            else g_tbdr.c_ldc++;
+            if (ca[i].storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) g_tbdr.c_sdc++;
+        }
+        if (dp || sp) {
+            VkAttachmentLoadOp dl = dp ? da.loadOp : sa.loadOp;
+            VkAttachmentStoreOp ds = dp ? da.storeOp : sa.storeOp;
+            if (dl == VK_ATTACHMENT_LOAD_OP_LOAD) g_tbdr.d_load++;
+            else if (dl == VK_ATTACHMENT_LOAD_OP_CLEAR) g_tbdr.d_clear++;
+            else g_tbdr.d_ldc++;
+            if (ds == VK_ATTACHMENT_STORE_OP_DONT_CARE) g_tbdr.d_sdc++;
+        }
+        if (fr >= g_tbdr.f0 + 60) {
+            VLOG("tbdr stats (%llu frames): passes=%u color(L=%u C=%u DC=%u storeDC=%u) depth(L=%u C=%u DC=%u storeDC=%u) chunk_splits=%u",
+                 (unsigned long long)(fr - g_tbdr.f0), g_tbdr.passes, g_tbdr.c_load, g_tbdr.c_clear, g_tbdr.c_ldc, g_tbdr.c_sdc,
+                 g_tbdr.d_load, g_tbdr.d_clear, g_tbdr.d_ldc, g_tbdr.d_sdc, g_tbdr.chunk_splits);
+            memset(&g_tbdr, 0, sizeof g_tbdr); g_tbdr.f0 = fr;
+        }
+    }
     { int lrz = VKA_ENV("DM_VK_LRZ_TOUCH", 0); if ((dp || sp) && lrz) vka_lrz_touch(g_cb, s_im[8], dp && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD, lrz); }   // PEANUTS: Adreno LRZ (vka_tex.c)
     #undef INAREA
     #undef WHOLE
@@ -879,7 +959,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
     if (vka_classic_rp()) {   // DM_VK_CLASSIC_RP: the same pass as a VkRenderPass with an imageless framebuffer
         rpkey k; memset(&k, 0, sizeof k); fbkey fk; memset(&fk, 0, sizeof fk);
         VkImageView views[9]; VkClearValue cv[9]; uint32_t na = 0;
-        k.n = (uint32_t)n; k.samples = R.samples; if (rd_only) k.clear |= 1u << 10;
+        k.n = (uint32_t)n; k.samples = R.samples; k.load_dc = load_dc; k.store_dc = store_dc;
         for (int i = 0; i < n; i++) {
             if (!ca[i].imageView) { k.cf[i] = VK_FORMAT_UNDEFINED; continue; }
             k.cf[i] = R.cf[i]; if (ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) k.clear |= 1u << i;
@@ -3282,7 +3362,8 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         int on = R.on; vka_rp_end(); (void)on;
         vka_nan_inputs(g_cb, ims, bs, ts, m, tstats);
     }
-    if (!rp_begin(rt, has_rt, sc, has_sc, d, same_targets)) { g_skipped++; return; }   // PEANUTS(upstream-candidate): reuse the target comparison
+    int full_prim = dw && !dw->mdi_cnt && !dw->ind && dw->count >= 3 && dw->count <= 6 && !di && !mesh && !sh[2] && !sh[3] && !sh[4];
+    if (!rp_begin(rt, has_rt, sc, has_sc, d, same_targets, sh[1], full_prim)) { g_skipped++; return; }   // PEANUTS(upstream-candidate): reuse the target comparison
     if ((R.df || R.sf) && !R.dread && depth_checked_pass != vka_n_rp && depth_sampled(sh, d)) {   // PEANUTS(upstream-candidate): a new pass needs its own scan
         vka_dread_act act = vka_dloop_action(1, depth_writes_d(d), V.fb_loop, VKA_ENV("DM_VK_DLOOP_KEEP", 0));   // PEANUTS: R.dloop / DM_VK_DLOOP_KEEP
         if (act == VKA_DREAD_KEEP) { if (V.fb_loop) R.dloop = 1; dloop_keep_note(sh[1]); }

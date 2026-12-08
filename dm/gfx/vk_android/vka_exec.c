@@ -691,6 +691,7 @@ static inline void chunk_check(void) {
         uint32_t w = 0, h = 0; int dep = vka_rp_depth(&w, &h);
         if ((uint64_t)w * h >= (16ull << 20)) return;   // a 6400x6400 ink map costs ~400 MB to store and load on a tiler: never split it mid-pass for chunking
         if (VKA_ENV("DM_VK_PARTLOG", 0)) VLOG("part split inside a pass of %ux%u%s", w, h, dep ? " with depth" : "");
+        { void vka_tbdr_note_chunk_split(void); vka_tbdr_note_chunk_split(); }
         vka_rp_end(); chunk();
     }
 }
@@ -1822,6 +1823,126 @@ static int mdi_rest(uint32_t op, const void *a, uint32_t size) {   // (a multi-d
     if (op == OP_DRAW_IDX) { if (size - 8 < sizeof(p_draw_idx)) return 0; const p_draw_idx *d = a; return d->mdi_cnt && d->mdi_i > 0 && vka_mdi_gpu(1, d->prim, d->mdi_n, d->mdi_stride); }
     return 0;
 }
+static const uint8_t *g_exec_cur;
+void vka_rp_exec_pos(const uint8_t *p) { g_exec_cur = p; }
+static int tex_matches_im(const tex_t *t, const tex_t *orig, const vka_img *im) {
+    if (!t || !im) return 0;
+    return t == orig || (im->mem && t->mem == im->mem);
+}
+static int sc_covers_im(const p_scissor *sc, int has_sc, const vka_img *im) {
+    if (!has_sc) return 1;
+    return sc->x <= 0 && sc->y <= 0 && (int64_t)sc->x + sc->w >= (int64_t)im->w && (int64_t)sc->y + sc->h >= (int64_t)im->h;
+}
+uint32_t vka_exec_store_dc(vka_img *const im[9], uint32_t cand_mask) {
+    if (!g_exec_cur || !cand_mask) return 0;
+    op_hdr h0; memcpy(&h0, g_exec_cur, sizeof h0);
+    if (h0.size < 8) return 0;
+    const uint8_t *q = g_exec_cur + h0.size;
+    uint32_t elig = cand_mask, decided = 0;
+    p_set_rt cur_rt = S.rt; int cur_has_rt = S.has_rt, cur_rc_skip = S.rc_skip;
+    p_scissor cur_sc = S.sc; int cur_has_sc = S.has_sc;
+    int same_pass = 1;
+    int cp = VKA_ENV("DM_VK_CHUNK_PASS", VKA_CHUNK_PASS_DEFAULT);
+    uint32_t part_draws = (uint32_t)(g_stat_draws - g_chunk_d0);
+    for (int step = 0; step < 2048 && elig; step++) {
+        op_hdr h; memcpy(&h, q, sizeof h);
+        if (h.size < 8) break;
+        const void *a = q + 8;
+        switch (h.op) {
+        case OP_END: case OP_CALL: case OP_WAIT_EVENT: case OP_WAIT_SYNC:
+            return decided;
+        case OP_JUMP:
+            memcpy(&q, a, 8);
+            continue;
+        case OP_RENDER_COND: {
+            const p_render_cond *rc = a;
+            if (rc->mode >= 2) cur_rc_skip = (rc->mode == 3);
+            else return decided;
+            break;
+        }
+        case OP_SET_RT:
+            cur_rt = *(const p_set_rt *)a; cur_has_rt = 1; same_pass = 0;
+            break;
+        case OP_SCISSOR:
+            cur_sc = *(const p_scissor *)a; cur_has_sc = 1;
+            break;
+        case OP_BARRIER: case OP_TF_STATE: case OP_DISPATCH: case OP_DLSS:
+            if (h.op == OP_DISPATCH || h.op == OP_DLSS) {
+                for (int i = 0; i < 8; i++) if ((elig >> i & 1) && im[i]->ever_read) elig &= ~(1u << i);
+                if ((elig & (3u << 8)) && im[8]->ever_read) elig &= ~(3u << 8);
+            }
+            same_pass = 0;
+            break;
+        case OP_CLEAR_COLOR:
+            if (!cur_rc_skip && cur_has_rt) {
+                const p_clear_color *c = a;
+                if (c->index >= 0 && c->index < 8 && cur_rt.color[c->index]) {
+                    const tex_t *ct = cur_rt.color[c->index];
+                    for (int i = 0; i < 8; i++) {
+                        if (!(elig >> i & 1) || !tex_matches_im(ct, S.rt.color[i], im[i])) continue;
+                        uint32_t has = fmt_chan_mask(im[i]->f.view);
+                        if ((c->mask & has) == has && sc_covers_im(&cur_sc, cur_has_sc, im[i]) &&
+                            (im[i]->levels <= 1 && im[i]->layers <= 1)) {
+                            decided |= (1u << i);
+                        }
+                        elig &= ~(1u << i);
+                    }
+                }
+            }
+            break;
+        case OP_CLEAR_DS:
+            if (!cur_rc_skip && cur_has_rt && cur_rt.depth && (elig & (3u << 8)) && tex_matches_im(cur_rt.depth, S.rt.depth, im[8])) {
+                const p_clear_ds *c = a;
+                int full = sc_covers_im(&cur_sc, cur_has_sc, im[8]) && (im[8]->levels <= 1 && im[8]->layers <= 1);
+                if (elig >> 8 & 1) {
+                    if (full && c->depth_mask) decided |= (1u << 8);
+                    if (c->depth_mask || !full) elig &= ~(1u << 8);
+                }
+                if (elig >> 9 & 1) {
+                    unsigned sm = (unsigned)c->stencil_mask & 0xff;
+                    if (full && sm == 0xff) decided |= (1u << 9);
+                    if (sm || !full) elig &= ~(1u << 9);
+                }
+            }
+            break;
+        case OP_CLEAR_TEX: {
+            const p_clear_tex *c = a;
+            for (int i = 0; i < 8; i++) if ((elig >> i & 1) && tex_matches_im(c->tex, S.rt.color[i], im[i])) elig &= ~(1u << i);
+            if ((elig & (3u << 8)) && tex_matches_im(c->tex, S.rt.depth, im[8])) elig &= ~(3u << 8);
+            break;
+        }
+        case OP_COPY_T2B: case OP_COPY_B2T: {
+            const p_copy_b2t *c = a;
+            for (int i = 0; i < 8; i++) if ((elig >> i & 1) && tex_matches_im(c->tex, S.rt.color[i], im[i])) elig &= ~(1u << i);
+            if ((elig & (3u << 8)) && tex_matches_im(c->tex, S.rt.depth, im[8])) elig &= ~(3u << 8);
+            break;
+        }
+        case OP_COPY_T2T: {
+            const p_copy_t2t *c = a;
+            for (int i = 0; i < 8; i++) if ((elig >> i & 1) && (tex_matches_im(c->src, S.rt.color[i], im[i]) || tex_matches_im(c->dst, S.rt.color[i], im[i]))) elig &= ~(1u << i);
+            if ((elig & (3u << 8)) && (tex_matches_im(c->src, S.rt.depth, im[8]) || tex_matches_im(c->dst, S.rt.depth, im[8]))) elig &= ~(3u << 8);
+            break;
+        }
+        case OP_DRAW: case OP_DRAW_IDX: case OP_DRAW_TEX:
+            part_draws++;
+            if (same_pass && cp > 0 && part_draws >= (uint32_t)cp && g_nx < NCHUNK) return decided;
+            if (!cur_rc_skip && !same_pass) {
+                if (cur_has_rt) {
+                    for (int j = 0; j < cur_rt.n && j < 8; j++) if (cur_rt.color[j]) {
+                        for (int i = 0; i < 8; i++) if ((elig >> i & 1) && tex_matches_im(cur_rt.color[j], S.rt.color[i], im[i])) elig &= ~(1u << i);
+                    }
+                    if (cur_rt.depth && (elig & (3u << 8)) && tex_matches_im(cur_rt.depth, S.rt.depth, im[8])) elig &= ~(3u << 8);
+                }
+                for (int i = 0; i < 8; i++) if ((elig >> i & 1) && im[i]->ever_read) elig &= ~(1u << i);
+                if ((elig & (3u << 8)) && im[8]->ever_read) elig &= ~(3u << 8);
+            }
+            break;
+        default: break;
+        }
+        q += h.size;
+    }
+    return decided;
+}
 static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk holds where it goes on)
     for (;;) {
         op_hdr h; memcpy(&h, p, sizeof h);
@@ -1912,11 +2033,11 @@ static int exec(const uint8_t *p, int depth) {   // 1: parked at a wait (g_pk ho
         case OP_DLSS: if (!S.rc_skip && g_cb) dlss_eval(a); break;
         case OP_BARRIER: if (g_cb && !bar_kept) { int32_t bits; memcpy(&bits, a, 4); if (!vka_gbar_game(g_cb, (uint32_t)bits)) vka_barrier(g_cb); } break;   // (vka_gbar.c: between dispatches, a compute-to-compute barrier at the next one)
         case OP_DRAW: if (S.rc_skip) vka_rtlog_skip(&S.rt, S.has_rt, &S.d, "skipped by a render condition");
-                      if (!S.rc_skip && g_cb) { p_draw t; const p_draw *d = draw_rec(a, h.size, &t); g_stat_draws++; mdx_before_draw(p, d); memu_before_draw(p, d); uint64_t sk = 0; if (g_oq_count) vka_draw_stats(NULL, &sk, NULL, NULL);
-                          vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, d, NULL); oq_lost(sk); } else if (!S.rc_skip && g_oq_count) g_oq_lost++; break;
+                      if (!S.rc_skip && g_cb) { p_draw t; const p_draw *d = draw_rec(a, h.size, &t); g_stat_draws++; mdx_before_draw(p, d); memu_before_draw(p, d); vka_rp_exec_pos(p); uint64_t sk = 0; if (g_oq_count) vka_draw_stats(NULL, &sk, NULL, NULL);
+                          vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, d, NULL); vka_rp_exec_pos(NULL); oq_lost(sk); } else if (!S.rc_skip && g_oq_count) g_oq_lost++; break;
         case OP_DRAW_IDX: if (S.rc_skip) vka_rtlog_skip(&S.rt, S.has_rt, &S.d, "skipped by a render condition");
-                          if (!S.rc_skip && g_cb) { p_draw_idx t; g_stat_draws++; mdx_before_draw(p, NULL); memu_before_draw(p, NULL); uint64_t sk = 0; if (g_oq_count) vka_draw_stats(NULL, &sk, NULL, NULL);
-                          vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, NULL, draw_idx_rec(a, h.size, &t)); oq_lost(sk); } else if (!S.rc_skip && g_oq_count) g_oq_lost++; break;
+                          if (!S.rc_skip && g_cb) { p_draw_idx t; g_stat_draws++; mdx_before_draw(p, NULL); memu_before_draw(p, NULL); vka_rp_exec_pos(p); uint64_t sk = 0; if (g_oq_count) vka_draw_stats(NULL, &sk, NULL, NULL);
+                          vka_draw(&S.d, &S.rt, S.has_rt, &S.sc, S.has_sc, NULL, draw_idx_rec(a, h.size, &t)); vka_rp_exec_pos(NULL); oq_lost(sk); } else if (!S.rc_skip && g_oq_count) g_oq_lost++; break;
         case OP_DISPATCH: mdx_write(); if (!S.rc_skip && g_cb) vka_dispatch(&S.d, a); break;
         case OP_TF_STATE: vka_tf_state(a, g_cb); break;   // PEANUTS: transform feedback's byte counts, and what was captured copied out at End / Pause (vka_tf.c); the state itself: vka_state_op above
         case OP_DRAW_TEX: not_yet(h.op); if (!S.rc_skip && g_oq_count) { g_oq_lost++; g_oqs_skip++; } break;
