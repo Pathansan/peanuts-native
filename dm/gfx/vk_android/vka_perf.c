@@ -9,6 +9,7 @@
 // stretch and 94-98 ms after 2.6 s of idle GPU: its clock follows load). DM_VK_ADPF_GPU=0 (live) reports CPU time only
 #if defined(__ANDROID__)
 #include "vka.h"
+#include <android/native_window.h>
 #include <dlfcn.h>
 #include <stdlib.h>
 #include <sys/resource.h>
@@ -19,6 +20,7 @@
 #include <string.h>
 #include <pthread.h>
 uint64_t vka_frame(void); double mtl_gpu_ms(uint64_t f);
+uint64_t vka_worker_sub_cpu(void); uint64_t vka_enc_cpu_ns(void); uint64_t vka_submit_cpu_ns(void);
 
 typedef struct APerformanceHintManager APerformanceHintManager;
 typedef struct APerformanceHintSession APerformanceHintSession;
@@ -33,12 +35,15 @@ static struct {
     void (*wd_gpu)(void *, int64_t); int (*report2)(APerformanceHintSession *, void *);
     // API 36: a session made from a creation config, marked as part of the graphics pipeline (the frame's work, CPU and GPU, rather than any thread's); the feature query
     void *(*cfg_create)(void); void (*cfg_release)(void *); void (*cfg_tids)(void *, const int32_t *, size_t); void (*cfg_target)(void *, int64_t); void (*cfg_pipeline)(void *, _Bool);
-    int (*create_cfg)(APerformanceHintManager *, void *, APerformanceHintSession **); _Bool (*feature)(int);
+    int (*cfg_surfaces)(void *, ANativeWindow **, int, void **, int); int (*cfg_auto)(void *, _Bool, _Bool);
+    int (*create_cfg)(APerformanceHintManager *, void *, APerformanceHintSession **); _Bool (*feature)(int); int (*max_pipe)(APerformanceHintManager *);
 } H;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static APerformanceHintSession *g_s; static int g_state;   // 0 not tried, 1 usable, -1 not available / off
 enum { MAXT = 16 };
-static int32_t g_tid[MAXT]; static int g_nt, g_dirty;
+static int32_t g_tid[MAXT]; static int g_nt, g_dirty, g_recreate, g_is_pipe;
+static int g_max_pipe, g_feat_surf, g_feat_auto_cpu, g_feat_auto_gpu, g_auto_cpu, g_auto_gpu;
+static ANativeWindow *g_win;
 static int64_t g_target = 16666667;
 
 static int avail(void) {
@@ -55,11 +60,16 @@ static int avail(void) {
     if (!H.get || !H.create || !H.target || !H.report || !H.get()) { VRED("no ADPF performance hint manager: the frame's threads run on the default governor"); return 0; }
     H.cfg_create = dlsym(h, "ASessionCreationConfig_create"); H.cfg_release = dlsym(h, "ASessionCreationConfig_release"); H.cfg_tids = dlsym(h, "ASessionCreationConfig_setTids");
     H.cfg_target = dlsym(h, "ASessionCreationConfig_setTargetWorkDurationNanos"); H.cfg_pipeline = dlsym(h, "ASessionCreationConfig_setGraphicsPipeline");
+    H.cfg_surfaces = dlsym(h, "ASessionCreationConfig_setNativeSurfaces"); H.cfg_auto = dlsym(h, "ASessionCreationConfig_setUseAutoTiming");
     H.create_cfg = dlsym(h, "APerformanceHint_createSessionUsingConfig"); H.feature = dlsym(h, "APerformanceHint_isFeatureSupported");
+    H.max_pipe = dlsym(h, "APerformanceHint_getMaxGraphicsPipelineThreadsCount");
+    if (H.max_pipe) g_max_pipe = H.max_pipe(H.get());
     if (H.feature) {   // APerformanceHintFeature in the NDK's order: sessions, power efficiency, surface binding, graphics pipeline, auto CPU, auto GPU
         static const char *const nm[] = {"sessions", "power efficiency", "surface binding", "graphics pipeline", "auto CPU", "auto GPU"};
-        char b[160]; size_t o = 0; for (int i = 0; i < 6 && o < sizeof b; i++) o += (size_t)snprintf(b + o, sizeof b - o, "%s%s %d", i ? "," : "", nm[i], (int)H.feature(i));
-        VLOG("ADPF features: %s; report with GPU time %s", b, H.report2 && H.wd_gpu ? "yes" : "no");
+        char b[160]; size_t o = 0; int fv[6] = {0};
+        for (int i = 0; i < 6 && o < sizeof b; i++) { fv[i] = (int)H.feature(i); o += (size_t)snprintf(b + o, sizeof b - o, "%s%s %d", i ? "," : "", nm[i], fv[i]); }
+        g_feat_surf = fv[2]; g_feat_auto_cpu = fv[4]; g_feat_auto_gpu = fv[5];
+        VLOG("ADPF features: %s; max pipeline threads %d; report with GPU time %s", b, g_max_pipe, H.report2 && H.wd_gpu ? "yes" : "no");
     }
     g_state = 1;
     return 1;
@@ -67,21 +77,56 @@ static int avail(void) {
 static void session_update(void) {   // g_mu held
     if (!g_dirty || !g_nt) return;
     g_dirty = 0;
-    if (g_s && H.threads && !H.threads(g_s, g_tid, (size_t)g_nt)) return;
+    int nt_pipe = g_max_pipe > 0 && g_nt > g_max_pipe ? g_max_pipe : g_nt;
+    if (g_s && !g_recreate && H.threads && !H.threads(g_s, g_tid, (size_t)(g_is_pipe ? nt_pipe : g_nt))) return;
+    g_recreate = 0;
     if (g_s && H.close) H.close(g_s);
-    g_s = NULL; int pipe = 0;
+    g_s = NULL; g_is_pipe = 0; g_auto_cpu = 0; g_auto_gpu = 0; int pipe = 0, surf = 0;
     // DM_VK_ADPF_PIPELINE=0 (restart with the session; default 1): a plain session. With 1 (API 36) the session is made as part of the graphics pipeline, whose reported
     // GPU time is the platform's input for the GPU's clock as well; a session the platform refuses as one (it limits graphics pipeline threads) is made plainly
     if (H.cfg_create && H.cfg_tids && H.cfg_target && H.cfg_pipeline && H.create_cfg && VKA_ENV("DM_VK_ADPF_PIPELINE", 1)) {
         void *c = H.cfg_create();
-        if (c) { H.cfg_tids(c, g_tid, (size_t)g_nt); H.cfg_target(c, g_target); H.cfg_pipeline(c, 1);
-                 // PEANUTS(upstream-candidate): plain ADPF fallback is expected when the platform refuses the graphics-pipeline flag; real session creation failure still logs VRED below
-                 int r = H.create_cfg(H.get(), c, &g_s); if (r || !g_s) { static int n; if (n++ < 2) VLOG("ADPF graphics pipeline session of %d threads not made (%d): a plain one", g_nt, r); g_s = NULL; } else pipe = 1;
-                 if (H.cfg_release) H.cfg_release(c); }
+        if (c) {
+            H.cfg_tids(c, g_tid, (size_t)nt_pipe); H.cfg_target(c, g_target); H.cfg_pipeline(c, 1);
+            // PEANUTS: bind the ANativeWindow on API 36+ when supported so the platform links GPU work to this surface (DM_VK_ADPF_SURFACE=0 off)
+            if (g_win && H.cfg_surfaces && g_feat_surf && VKA_ENV("DM_VK_ADPF_SURFACE", 1)) {
+                ANativeWindow *ws[1] = {g_win};
+                if (!H.cfg_surfaces(c, ws, 1, NULL, 0)) surf = 1;
+            }
+            // PEANUTS: optional API 36 automatic timing mode (DM_VK_ADPF_AUTO: 0=manual [default], 1=auto GPU, 2=auto CPU+GPU)
+            int am = VKA_ENV("DM_VK_ADPF_AUTO", 0);
+            int ac = am >= 2 && g_feat_auto_cpu && surf, ag = am >= 1 && g_feat_auto_gpu && surf;
+            if ((ac || ag) && H.cfg_auto && !H.cfg_auto(c, ac != 0, ag != 0)) { g_auto_cpu = ac; g_auto_gpu = ag; }
+            // PEANUTS(upstream-candidate): plain ADPF fallback is expected when the platform refuses the graphics-pipeline flag; real session creation failure still logs VRED below
+            int r = H.create_cfg(H.get(), c, &g_s);
+            if (r || !g_s) {
+                static int n;
+                if (n++ < 4) VLOG("ADPF graphics pipeline session of %d threads%s not made (%d): a plain one", nt_pipe, surf ? " (surface)" : "", r);
+                g_s = NULL; g_auto_cpu = 0; g_auto_gpu = 0; surf = 0;
+            } else { pipe = 1; g_is_pipe = 1; }
+            if (H.cfg_release) H.cfg_release(c);
+        }
     }
     if (!g_s) g_s = H.create(H.get(), g_tid, (size_t)g_nt, g_target);
     if (!g_s) { static int n; if (n++ < 2) VRED("ADPF session of %d threads not made", g_nt); }
-    else VLOG("ADPF session%s: %d threads, target %.2f ms", pipe ? " (graphics pipeline)" : "", g_nt, g_target / 1e6);
+    else VLOG("ADPF session%s%s%s: %d threads, target %.2f ms", pipe ? " (graphics pipeline)" : "", surf ? " +surface" : "",
+              g_auto_cpu && g_auto_gpu ? " +auto(cpu+gpu)" : g_auto_gpu ? " +auto(gpu)" : "", pipe ? nt_pipe : g_nt, g_target / 1e6);
+}
+void vka_perf_nice(int nice) { if (nice) setpriority(PRIO_PROCESS, 0, nice); }
+void vka_perf_window(ANativeWindow *w) {
+    if (!avail()) return;
+    pthread_mutex_lock(&g_mu);
+    if (w != g_win) {
+        if (w) ANativeWindow_acquire(w);
+        ANativeWindow *old = g_win;
+        g_win = w;
+        if (H.cfg_surfaces && g_feat_surf && VKA_ENV("DM_VK_ADPF_SURFACE", 1)) {
+            g_recreate = 1; g_dirty = 1;
+            if (!w && g_s) session_update();   // detach surface before caller releases old ANativeWindow
+        }
+        if (old) ANativeWindow_release(old);
+    }
+    pthread_mutex_unlock(&g_mu);
 }
 // The calling thread takes part in frames: into the session (once)
 void vka_perf_thread(int nice) {
@@ -131,6 +176,19 @@ void vka_perf_frame(double period_s) {
     vka_perf_thread(0);
     static __thread int64_t last; struct timespec ts; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
     int64_t c = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec, work = last ? c - last : 0; last = c;
+    // PEANUTS: include replay, encoder, and async submit thread CPU time in ADPF CPU work.
+    // vka_perf_frame runs on vk-present (~1-2 ms CPU); reporting only vk-present's CPU time tells
+    // Tensor G5 PowerHAL the frame is <10% loaded and drops CPU cores to 533-921 MHz while vk-submit/vk-replay/vk-enc run.
+    static __thread uint64_t p_rep, p_enc, p_sub; static __thread int p_init;
+    uint64_t c_rep = vka_worker_sub_cpu(), c_enc = vka_enc_cpu_ns(), c_sub = vka_submit_cpu_ns();
+    int64_t cpu_work = work > 0 ? work : 0;
+    if (p_init) {
+        if (c_rep > p_rep) cpu_work += (int64_t)(c_rep - p_rep);
+        if (c_enc > p_enc) cpu_work += (int64_t)(c_enc - p_enc);
+        if (c_sub > p_sub) cpu_work += (int64_t)(c_sub - p_sub);
+        if (cpu_work > 500000000ll) cpu_work = 500000000ll;
+    }
+    p_rep = c_rep; p_enc = c_enc; p_sub = c_sub; p_init = 1;
     static __thread int64_t wlast; clock_gettime(CLOCK_MONOTONIC, &ts); int64_t w = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec, w0 = wlast; wlast = w;
     int64_t gpu = 0;   // the newest frame whose GPU time is in (it comes in a few frames late)
     int64_t s_start = 0, s_total = 0;   // DM_VK_ADPF_SPAN: that frame's start (CLOCK_MONOTONIC) and its span
@@ -151,17 +209,22 @@ void vka_perf_frame(double period_s) {
     pthread_mutex_lock(&g_mu);
     session_update();
     if (g_s && tgt != g_target) { g_target = tgt; H.target(g_s, tgt); VLOG("ADPF target %.2f ms", tgt / 1e6); }
-    if (g_s && pct) {
-        if (gpu > 0 && s_total > 0 && s_start > 0) {
+    if (g_s && !(g_auto_cpu && g_auto_gpu)) {
+        if (pct && !g_auto_gpu && gpu > 0 && s_total > 0 && s_start > 0) {
+            if (s_total < gpu) s_total = gpu;
+            if (s_total < cpu_work) s_total = cpu_work;
             static void *wd; if (!wd) wd = H.wd_create();
-            if (wd) { H.wd_start(wd, s_start); H.wd_total(wd, s_total); H.wd_cpu(wd, work > 0 ? work : 0); H.wd_gpu(wd, gpu);
-                      int r = H.report2(g_s, wd); static int nl; if (r && nl++ < 3) VRED("ADPF report of the frame's span: %d", r); else if (!r && !nl++) VLOG("ADPF: frames report their span (%.2f ms, GPU %.2f ms) against %.2f ms (DM_VK_ADPF_SPAN=%d)", s_total / 1e6, gpu / 1e6, tgt / 1e6, pct); }
-        }
-    } else if (g_s && gpu > 0 && w0 && w > w0) {
-        static void *wd; if (!wd) wd = H.wd_create();
-        if (wd) { H.wd_start(wd, w0); H.wd_total(wd, w - w0); H.wd_cpu(wd, work > 0 ? work : 0); H.wd_gpu(wd, gpu);
-                  int r = H.report2(g_s, wd); static int nl; if (r && nl++ < 3) VRED("ADPF report with GPU time: %d", r); else if (!r && !nl++) VLOG("ADPF: frames report their GPU time (%.2f ms)", gpu / 1e6); }
-    } else if (g_s && work > 0) H.report(g_s, work);
+            if (wd) { H.wd_start(wd, s_start); H.wd_total(wd, s_total); H.wd_cpu(wd, cpu_work); H.wd_gpu(wd, gpu);
+                      int r = H.report2(g_s, wd); static int nl; if (r && nl++ < 3) VRED("ADPF report of the frame's span: %d", r); else if (!r && !nl++) VLOG("ADPF: frames report their span (%.2f ms, CPU %.2f ms, GPU %.2f ms) against %.2f ms (DM_VK_ADPF_SPAN=%d)", s_total / 1e6, cpu_work / 1e6, gpu / 1e6, tgt / 1e6, pct); }
+        } else if (!g_auto_gpu && gpu > 0 && w0 && w > w0) {
+            int64_t tot = w - w0;
+            if (tot < gpu) tot = gpu;
+            if (tot < cpu_work) tot = cpu_work;
+            static void *wd; if (!wd) wd = H.wd_create();
+            if (wd) { H.wd_start(wd, w0); H.wd_total(wd, tot); H.wd_cpu(wd, cpu_work); H.wd_gpu(wd, gpu);
+                      int r = H.report2(g_s, wd); static int nl; if (r && nl++ < 3) VRED("ADPF report with GPU time: %d", r); else if (!r && !nl++) VLOG("ADPF: frames report their GPU time (CPU %.2f ms, GPU %.2f ms)", cpu_work / 1e6, gpu / 1e6); }
+        } else if (!g_auto_cpu && cpu_work > 0) H.report(g_s, cpu_work);
+    }
     pthread_mutex_unlock(&g_mu);
 }
 // ---------- The pace line (vka_pace.h) ----------
@@ -223,6 +286,41 @@ static void pace_gpu(char *b, size_t n) {
         if (!ok || !cur) continue;
         if ((f = fopen(pp[k][1], "re"))) { if (fscanf(f, "%lu", &max) != 1) max = 0; fclose(f); }
         snprintf(b, n, "%lu/%lu", cur / 1000000, max / 1000000); return;
+    }
+    // PEANUTS: non-KGSL devfreq GPUs (e.g. Pixel Tensor G5 /sys/class/devfreq/34f00000.gpu0/{cur_freq,max_freq}, Mali, PowerVR)
+    static int df_scanned; static char df_cur[160], df_max[160];
+    if (!df_scanned) {
+        df_scanned = 1;
+        DIR *d = opendir("/sys/class/devfreq");
+        if (d) {
+            struct dirent *de;
+            while ((de = readdir(d))) {
+                if (de->d_name[0] == '.') continue;
+                if (!strstr(de->d_name, "gpu") && !strstr(de->d_name, "mali") && !strstr(de->d_name, "pvr")) continue;
+                char pc[160], pm[160];
+                snprintf(pc, sizeof pc, "/sys/class/devfreq/%s/cur_freq", de->d_name);
+                FILE *f = fopen(pc, "re");
+                if (!f) continue;
+                unsigned long v = 0; int ok = fscanf(f, "%lu", &v) == 1; fclose(f);
+                if (!ok || !v) continue;
+                snprintf(pm, sizeof pm, "/sys/class/devfreq/%s/max_freq", de->d_name);
+                snprintf(df_cur, sizeof df_cur, "%s", pc);
+                snprintf(df_max, sizeof df_max, "%s", pm);
+                break;
+            }
+            closedir(d);
+        }
+    }
+    if (df_cur[0]) {
+        unsigned long cur = 0, max = 0; FILE *f = fopen(df_cur, "re");
+        if (f) {
+            int ok = fscanf(f, "%lu", &cur) == 1; fclose(f);
+            if (ok && cur) {
+                if ((f = fopen(df_max, "re"))) { if (fscanf(f, "%lu", &max) != 1) max = 0; fclose(f); }
+                unsigned long div = cur >= 10000000ul ? 1000000ul : cur >= 10000ul ? 1000ul : 1ul;
+                snprintf(b, n, "%lu/%lu", cur / div, max / div); return;
+            }
+        }
     }
     snprintf(b, n, "not readable");
 }

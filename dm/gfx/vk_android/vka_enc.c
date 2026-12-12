@@ -439,7 +439,9 @@ static _Atomic uint32_t g_tail_every = 16384;
 // Where the encoder's time goes (the pace line, vka_enc_pace): one call in 16 timed by its kind (the virtual counter), and every call counted. Written by the encoder thread only
 static uint64_t g_kn[E_N], g_kt[E_N], g_ktn[E_N];
 static _Atomic int g_enc_tid;
+static _Atomic uint64_t g_enc_cpu_ns;   // PEANUTS: encoder thread CPU time for ADPF (vka_perf.c)
 int vka_enc_tid(void) { return atomic_load_explicit(&g_enc_tid, memory_order_relaxed); }
+uint64_t vka_enc_cpu_ns(void) { return atomic_load_explicit(&g_enc_cpu_ns, memory_order_relaxed); }
 static inline uint64_t enc_cnt(void) { uint64_t v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v; }
 #define KADD(a, i, v) __atomic_store_n(&(a)[i], (a)[i] + (v), __ATOMIC_RELAXED)
 static void *enc_main(void *arg) {
@@ -485,6 +487,7 @@ static void *enc_main(void *arg) {
             }
         }
         atomic_fetch_add_explicit(&g_busy_ns, mono_ns() - b0, memory_order_relaxed);
+        { struct timespec cts; if (!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cts)) atomic_store_explicit(&g_enc_cpu_ns, (uint64_t)cts.tv_sec * 1000000000ull + (uint64_t)cts.tv_nsec, memory_order_relaxed); }
     }
     return NULL;
 }

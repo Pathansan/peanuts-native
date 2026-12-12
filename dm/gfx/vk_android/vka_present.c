@@ -822,11 +822,13 @@ static int swap_create(void) {
     return 1;
 }
 static void window_take(void) {   // g_pmu held
+    void vka_perf_window(ANativeWindow *w);
     ANativeWindow *w = g_win_new; uint64_t gen = g_win_gen; g_win_new = NULL;
     pthread_mutex_unlock(&g_pmu);
     swap_destroy(1);
-    if (g_win) ANativeWindow_release(g_win);
+    if (g_win) { vka_perf_window(NULL); ANativeWindow_release(g_win); }
     g_win = w; g_fps_set = 0;
+    if (w) vka_perf_window(w);
     if (w && V.has_android_surface) {
         VkAndroidSurfaceCreateInfoKHR si = {VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR, .window = w};
         VkResult r = vk.vkCreateAndroidSurfaceKHR(V.inst, &si, NULL, &g_surf); VkBool32 ok = VK_FALSE;

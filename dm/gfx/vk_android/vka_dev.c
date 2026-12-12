@@ -609,6 +609,8 @@ static struct {
     subq_ent q[SUBQ_N]; uint64_t head, tail, done;
     int started, enabled;
 } g_subq = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER};
+static _Atomic uint64_t g_subq_cpu_ns;
+uint64_t vka_submit_cpu_ns(void) { return atomic_load_explicit(&g_subq_cpu_ns, memory_order_relaxed); }
 static void *subq_main(void *arg) {
     (void)arg; pthread_setname_np(pthread_self(), "vk-submit"); vka_fp_host("vk-submit"); void vka_perf_thread(int nice); vka_perf_thread(-8);
     for (;;) {
@@ -618,6 +620,7 @@ static void *subq_main(void *arg) {
         pthread_cond_signal(&g_subq.cv);
         pthread_mutex_unlock(&g_subq.mu);
         VkResult r = vka_submit_fence(e.cb, e.signal, e.fence, e.gate);
+        { struct timespec cts; if (!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cts)) atomic_store_explicit(&g_subq_cpu_ns, (uint64_t)cts.tv_sec * 1000000000ull + (uint64_t)cts.tv_nsec, memory_order_relaxed); }
         if (r) {
             static _Atomic int nerr;
             if (atomic_fetch_add(&nerr, 1) < 8) VRED("async submit (signal %llu): %d", (unsigned long long)e.signal, r);
@@ -979,7 +982,7 @@ VkResult vka_tl_wait(VkSemaphore s, uint64_t v, uint64_t timeout_ns) {
     }
 }
 static void *completion_main(void *arg) {
-    (void)arg; pthread_setname_np(pthread_self(), "vk-complete"); vka_fp_host("vk-complete"); void vka_perf_thread(int nice); vka_perf_thread(-8);   // vka_perf.c
+    (void)arg; pthread_setname_np(pthread_self(), "vk-complete"); vka_fp_host("vk-complete"); void vka_perf_nice(int nice); vka_perf_nice(-8);   // PEANUTS: keep urgent priority without consuming an ADPF graphics-pipeline thread slot (limit 5 on Tensor G5)
     uint64_t stall_t0 = 0, stall_at = 0; int stall_logged = 0;
     for (;;) {
         pthread_mutex_lock(&g_fmu);

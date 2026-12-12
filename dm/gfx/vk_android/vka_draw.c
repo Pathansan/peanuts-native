@@ -173,6 +173,7 @@ static void rp_miss_reset(void);   // g_miss_n, below: a submission's draws star
 static void tbc_reset(void);   // PEANUTS: (below)
 void vka_draw_sub_begin(VkCommandBuffer cb, unsigned slot) {
     g_cb = cb; g_slot = slot % NSLOT; vka_dyn_invalidate();
+    R.pbar_vs_src = 0; R.pbar_vs_acc = 0;
     rp_miss_reset();
     { void vka_mem_rec_thread(void); vka_mem_rec_thread(); }   // the address lookups' cache outside TLS for the recording thread (vka_mem.c)
     drv_memo_reset();   // the last submission's scratch spans go with its fence
@@ -222,6 +223,7 @@ static struct {
     int rt_cont, dread, dloop;                           // SET_RT continued the pass; a draw of the pass sampled its depth attachment; a draw of the pass entered a depth feedback loop (V.fb_loop)   // PEANUTS: dloop
     struct { vka_img *im, *sh; uint32_t lv, l0, nl, bw, bh; VkBuffer zb; VkDeviceSize zo; } bc[8]; int nbc;   // block-compressed targets drawn through their shadows (bcrt_attach), copied back at the pass end   // PEANUTS: zb is the staging buffer of a depth texture drawn through a colour view (zrt_attach)
     int rsc; float rsf;                                  // PEANUTS: its targets are scaled images (DM_RES_SCALE, vka_rp_rs), and the factor (1.0 when not): viewports and scissors are scaled by it
+    VkPipelineStageFlags pbar_vs_src; VkAccessFlags pbar_vs_acc;   // PEANUTS: attachment writes synced to fragment/compute/transfer only; deferred pre-fragment flush (DM_VK_TBDR_BARRIER)
 } R;
 // Inline uniform updates (OP_UPDATE_UB) that came with a render pass open (DM_VK_UB_DEFER, default 1): Vulkan forbids vkCmdCopyBuffer inside a rendering pass, and ending the
 // pass for each update split Splatoon Raiders' 6400x6400 ink-map occlusion-query pass 150-1,550 times a frame (7 inline updates per query). While R.on is open, the updates are
@@ -447,12 +449,27 @@ void vka_rp_end(void) {
     g_zlog_pass = 0;
     vka_oq_pass_end();   // an occlusion query active in the pass ends inside it
     if (R.classic) vk.vkCmdEndRenderPass(g_cb); else vk.vkCmdEndRendering(g_cb);
-    // PEANUTS begin: scope pass-end barrier to the stages that wrote in this pass
+    // PEANUTS begin: scope pass-end barrier to the stages that wrote in this pass.
+    // With DM_VK_TBDR_BARRIER (default on PowerVR), non-shader-write passes target fragment/attachment/compute/transfer
+    // so PowerVR can overlap the next pass's TA (vertex/tiling) stage with this pass's 3D shading; pre-fragment stages
+    // are flushed lazily only before a draw whose VS/TCS/TES/GS/MS reads textures/memory or uses indirect args.
     VkPipelineStageFlags src = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkAccessFlags acc = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     if (R.df || R.sf) { src |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT; acc |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT; }
-    if (R.swrite) { src |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT; acc |= VK_ACCESS_SHADER_WRITE_BIT; }
-    vka_barrier_stages(g_cb, src, acc, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    if (R.swrite) {
+        src |= VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT; acc |= VK_ACCESS_SHADER_WRITE_BIT;
+        vka_barrier_stages(g_cb, src, acc, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        R.pbar_vs_src = 0; R.pbar_vs_acc = 0;
+    } else if (VKA_ENV("DM_VK_TBDR_BARRIER", V.driver_id == VK_DRIVER_ID_IMAGINATION_PROPRIETARY)) {
+        VkPipelineStageFlags dst = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+            VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        vka_barrier_stages(g_cb, src, acc, dst, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        R.pbar_vs_src |= src; R.pbar_vs_acc |= acc;
+    } else {
+        vka_barrier_stages(g_cb, src, acc, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        R.pbar_vs_src = 0; R.pbar_vs_acc = 0;
+    }
     // PEANUTS end
     vka_xp_ts(g_cb, 1);
     if (VKA_ENV("PN_PVRC_PEEK_C2", 0) && R.full_w == 1920 && R.full_h == 1080 && R.nci >= 4 && R.cf[1] == 43 && R.cf[2] == 37) {
@@ -887,13 +904,13 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         if (sp) { load_dc |= 1u << 9; store_dc |= 1u << 9; }
     } else {
         int tbdr_log = VKA_ENV("DM_VK_TBDR_LOG", 0);
-        if (VKA_ENV("DM_VK_TBDR_LOAD_DC", 0)) {
+        if (VKA_ENV("DM_VK_TBDR_LOAD_DC", V.driver_id == VK_DRIVER_ID_IMAGINATION_PROPRIETARY)) {
             int any_load = (dp && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) || (sp && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
             for (int i = 0; !any_load && i < n; i++) if (ca[i].imageView && ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) any_load = 1;
             if (!any_load) { /* already cleared */ }
             else if (R.rsc || R.layers > 1 || !full_prim || !fs || d->poly.mode != NVN_POLYGON_MODE_FILL || d->poly.cull != NVN_FACE_NONE || d->ms.a2c) { if (tbdr_log) g_tbdr.r_prim++; }
             else if (!fs->no_kill) { if (tbdr_log) { if (fs->e->flags & DMSH_VK_F_ALPHA_TEST) g_tbdr.r_ez_at++; else g_tbdr.r_ez++; } }
-            else if ((fs->e->flags & DMSH_VK_F_ALPHA_TEST) && d->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS) { if (tbdr_log) g_tbdr.r_at++; }
+            else if ((fs->no_kill == 2 || (fs->e->flags & DMSH_VK_F_ALPHA_TEST)) && d->color.alpha_func && d->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS) { if (tbdr_log) g_tbdr.r_at++; }
             else if (!d->has_vp) { if (tbdr_log) g_tbdr.r_vpsc++; }
             else {
                 float vx0 = fminf(d->vp[0][0], d->vp[0][0] + d->vp[0][2]), vy0 = fminf(d->vp[0][1], d->vp[0][1] + d->vp[0][3]);
@@ -933,7 +950,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
         for (int i = 0; i < n; i++) if (ca[i].imageView && s_im[i] && ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) s_im[i]->ever_loaded |= 4;
         if (dp && s_im[8] && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) s_im[8]->ever_loaded |= 1;
         if (sp && s_im[8] && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) s_im[8]->ever_loaded |= 2;
-        if (VKA_ENV("DM_VK_TBDR_STORE_DC", 0)) {
+        if (VKA_ENV("DM_VK_TBDR_STORE_DC", V.driver_id == VK_DRIVER_ID_IMAGINATION_PROPRIETARY)) {
             uint32_t cand = 0;
             for (int i = 0; i < n; i++) if (ca[i].imageView && s_im[i]) cand |= 1u << i;
             if (dp && s_im[8]) cand |= 1u << 8;
@@ -3409,6 +3426,19 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
     int full_prim = !mesh && !sh[2] && !sh[3] && !sh[4] && prim_fill &&
                     ((dw && !dw->mdi_cnt && !dw->ind && dw->count >= 3 && dw->count <= 6) ||
                      (di && !di->mdi_cnt && !di->ind && di->count >= 3 && di->count <= 6));
+    // PEANUTS: flush deferred pass-end attachment writes to pre-fragment stages only when a draw reads textures/memory in VS/TCS/TES/GS/MS or uses indirect args
+    if (R.pbar_vs_src) {
+        int need_pre = (dw && (dw->ind || dw->mdi_cnt)) || (di && (di->ind || di->mdi_cnt));
+        static const int pst[6] = {0, 2, 3, 4, 6, 7};
+        for (int pi = 0; !need_pre && pi < 6; pi++) if (sh[pst[pi]] && sh[pst[pi]]->reads_tex_or_mem) need_pre = 1;
+        if (need_pre) {
+            if (R.on) { vka_tbdr_end(7); vka_rp_end(); same_targets = 0; }
+            vka_barrier_stages(g_cb, R.pbar_vs_src, R.pbar_vs_acc,
+                               VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT,
+                               VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+            R.pbar_vs_src = 0; R.pbar_vs_acc = 0;
+        }
+    }
     if (!rp_begin(rt, has_rt, sc, has_sc, d, same_targets, sh[1], full_prim)) { g_skipped++; return; }   // PEANUTS(upstream-candidate): reuse the target comparison
     if ((R.df || R.sf) && !R.dread && depth_checked_pass != vka_n_rp && depth_sampled(sh, d)) {   // PEANUTS(upstream-candidate): a new pass needs its own scan
         vka_dread_act act = vka_dloop_action(1, depth_writes_d(d), V.fb_loop, VKA_ENV("DM_VK_DLOOP_KEEP", 0));   // PEANUTS: R.dloop / DM_VK_DLOOP_KEEP

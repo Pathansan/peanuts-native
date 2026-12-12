@@ -700,14 +700,43 @@ static int terrain_normal_centroid(uint32_t **words, size_t *bytes) {
     }
     return 0;
 }
-static int spv_has_kill(const uint32_t *w, size_t nw) {
+// PEANUTS: classify fragment shader discard behavior for TBDR LOAD_OP_DONT_CARE:
+// 1 = no kill/demote/terminate at all;
+// 2 = only the translator's SpecId-guarded alpha-test epilogue OpKill (safe when alpha_func is ALWAYS / disabled);
+// 0 = real shader kill/demote/terminate.
+static uint8_t spv_kill_kind(const uint32_t *w, size_t nw, int has_alpha_test) {
+    uint32_t spec_id = 0;
+    size_t prev[6] = {0}; int np = 0;
+    int saw_at = 0;
     for (size_t i = 5; i < nw;) {
         uint32_t wc = w[i] >> 16, op = w[i] & 0xffffu;
         if (!wc || i + wc > nw) break;
-        if (op == 252u || op == 4416u || op == 5380u) return 1; // OpKill, OpTerminateInvocation, OpDemoteToHelperInvocation
+        if (op == 71u && wc == 4u && w[i + 2] == 11u && w[i + 3] == DMSH_VK_SPEC_ALPHA_FUNC) spec_id = w[i + 1];
+        if (op == 4416u || op == 5380u) return 0; // OpTerminateInvocation, OpDemoteToHelperInvocation
+        if (op == 252u) { // OpKill
+            int is_at = 0;
+            if (has_alpha_test && spec_id && np >= 6 && i + 3 < nw) {
+                size_t p_lbl = prev[0], p_br = prev[1], p_sm = prev[2], p_sel = prev[3], p_eq = prev[5];
+                size_t n_lbl = i + wc, n_ret = n_lbl + 2;
+                if ((w[p_lbl] >> 16) == 2u && (w[p_lbl] & 0xffffu) == 248u &&
+                    (w[p_br] >> 16) == 4u && (w[p_br] & 0xffffu) == 250u && w[p_br + 3] == w[p_lbl + 1] &&
+                    (w[p_sm] >> 16) == 3u && (w[p_sm] & 0xffffu) == 247u && w[p_sm + 1] == w[p_br + 2] &&
+                    (w[p_sel] >> 16) == 6u && (w[p_sel] & 0xffffu) == 169u && w[p_sel + 2] == w[p_br + 1] &&
+                    (w[p_eq] >> 16) == 5u && (w[p_eq] & 0xffffu) == 170u && w[p_eq + 2] == w[p_sel + 3] && w[p_eq + 3] == spec_id &&
+                    n_ret < nw &&
+                    (w[n_lbl] >> 16) == 2u && (w[n_lbl] & 0xffffu) == 248u && w[n_lbl + 1] == w[p_br + 2] &&
+                    (w[n_ret] >> 16) == 1u && (w[n_ret] & 0xffffu) == 253u) {
+                    is_at = 1;
+                }
+            }
+            if (!is_at) return 0;
+            saw_at = 1;
+        }
+        for (int k = 5; k > 0; k--) prev[k] = prev[k - 1];
+        prev[0] = i; if (np < 6) np++;
         i += wc;
     }
-    return 0;
+    return saw_at ? 2 : 1;
 }
 static VkShaderModule spv_module(const vka_shlib *L, const dmsh_vk_entry *e, const dmsh_vk_module *m, uint64_t key, const char **why, char *err, size_t errn, uint8_t *fcomp, uint8_t *no_kill, int variant) {
     size_t nb = 0; uint32_t *w = lib_words(L, e, m, &nb, err, errn);
@@ -715,7 +744,7 @@ static VkShaderModule spv_module(const vka_shlib *L, const dmsh_vk_entry *e, con
     if (variant == VKA_MOD_TERRAIN_NORMAL && !terrain_normal_centroid(&w, &nb)) { // PEANUTS (PR #164)
         free(w); *why = "terrain normal centroid variant could not be made"; return VK_NULL_HANDLE;
     }
-    if (no_kill) *no_kill = (uint8_t)!spv_has_kill(w, nb / 4);
+    if (no_kill) *no_kill = spv_kill_kind(w, nb / 4, (e->flags & DMSH_VK_F_ALPHA_TEST) != 0);
     if (fcomp && vka_spv_fout_comps(w, nb / 4, fcomp)) memset(fcomp, 0xf, 8);   // a pixel shader's output components (the colour write mask: vka_draw.c)
     prep_words(e, key, &w, &nb);
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nb, .pCode = w};
@@ -1046,6 +1075,12 @@ vka_shader *vka_shader_make(const vka_shlib *L, uint64_t key) {
         s->e = e; s->b = vka_shlib_binds(L, e); s->chash = vka_shlib_entry_hash(L, e);
         why = refusal(L, e);
         { const tp_ent *tp = why ? NULL : tabpool_of(L, e); if (tp) s->b = tp->b; }   // PEANUTS: its arrays over tables of handles as their samplers (tabpool, above)
+        for (uint32_t k = 0; !why && k < e->bind_count; k++) {
+            uint8_t kd = s->b[k].kind;
+            if (kd == DMSH_VK_KIND_SBUF || kd == DMSH_VK_KIND_SBUF_UBO || kd == DMSH_VK_KIND_TEX || kd == DMSH_VK_KIND_TBUF ||
+                kd == DMSH_VK_KIND_IMG || kd == DMSH_VK_KIND_TEX_UBO || kd == DMSH_VK_KIND_TEX_C2A || kd == DMSH_VK_KIND_TEX_POOL ||
+                kd == DMSH_VK_KIND_GMEM_MAP || kd == DMSH_VK_KIND_TEX_DYN || kd == DMSH_VK_KIND_IMG_UBO) { s->reads_tex_or_mem = 1; break; }
+        }
         const dmsh_vk_module *m = why ? NULL : vka_shlib_module(L, e, DMSH_VK_MOD_BASE);
         if (!why && !m) why = "no base module";
         memset(s->fcomp, 0xf, sizeof s->fcomp);
