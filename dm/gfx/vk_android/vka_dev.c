@@ -600,12 +600,94 @@ static VkResult submit_x(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, co
     if (r == VK_ERROR_DEVICE_LOST) vka_device_lost("a submission");
     return r;
 }
+// PEANUTS begin: dedicated async submit thread (DM_VK_SUBMIT_TH) so high-overhead vkQueueSubmit
+// drivers (e.g. PowerVR) never stall the encoder thread during part_submit or block replay at commit.
+enum { SUBQ_N = 64 };
+typedef struct { VkCommandBuffer cb; uint64_t signal, gate; VkFence fence; } subq_ent;
+static struct {
+    pthread_mutex_t mu; pthread_cond_t cv, done_cv;
+    subq_ent q[SUBQ_N]; uint64_t head, tail, done;
+    int started, enabled;
+} g_subq = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER};
+static void *subq_main(void *arg) {
+    (void)arg; pthread_setname_np(pthread_self(), "vk-submit"); vka_fp_host("vk-submit"); void vka_perf_thread(int nice); vka_perf_thread(-8);
+    for (;;) {
+        pthread_mutex_lock(&g_subq.mu);
+        while (g_subq.head == g_subq.tail) pthread_cond_wait(&g_subq.cv, &g_subq.mu);
+        subq_ent e = g_subq.q[g_subq.head++ % SUBQ_N];
+        pthread_cond_signal(&g_subq.cv);
+        pthread_mutex_unlock(&g_subq.mu);
+        VkResult r = vka_submit_fence(e.cb, e.signal, e.fence, e.gate);
+        if (r) {
+            static _Atomic int nerr;
+            if (atomic_fetch_add(&nerr, 1) < 8) VRED("async submit (signal %llu): %d", (unsigned long long)e.signal, r);
+            if (e.signal) {
+                pthread_mutex_lock(&V.qmu);
+                VkResult sr = vka_hung() ? VK_ERROR_DEVICE_LOST : vka_host_signal(V.tl, e.signal);
+                if (!sr && e.signal > V.tl_queued) __atomic_store_n(&V.tl_queued, e.signal, __ATOMIC_RELEASE);
+                pthread_mutex_unlock(&V.qmu);
+            }
+        }
+        pthread_mutex_lock(&g_subq.mu);
+        g_subq.done++;
+        pthread_cond_broadcast(&g_subq.done_cv);
+        pthread_mutex_unlock(&g_subq.mu);
+    }
+    return NULL;
+}
+static int subq_init(void) {
+    if (__atomic_load_n(&g_subq.started, __ATOMIC_ACQUIRE)) return __atomic_load_n(&g_subq.enabled, __ATOMIC_ACQUIRE);
+    pthread_mutex_lock(&g_subq.mu);
+    if (!g_subq.started) {
+        int want = VKA_ENV("DM_VK_SUBMIT_TH", V.driver_id == VK_DRIVER_ID_IMAGINATION_PROPRIETARY) != 0;
+        if (want) {
+            pthread_t th;
+            if (!pthread_create(&th, NULL, subq_main, NULL)) {
+                pthread_detach(th);
+                __atomic_store_n(&g_subq.enabled, 1, __ATOMIC_RELEASE);
+                VLOG("async submit thread: replay parts and commits go through vk-submit (DM_VK_SUBMIT_TH=0: inline)");
+            } else {
+                VRED("cannot start vk-submit thread: submitting inline");
+            }
+        }
+        __atomic_store_n(&g_subq.started, 1, __ATOMIC_RELEASE);
+    }
+    int en = __atomic_load_n(&g_subq.enabled, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_subq.mu);
+    return en;
+}
+int vka_submit_async(VkCommandBuffer cb, uint64_t signal, VkFence fence, uint64_t gate) {
+    if (!subq_init()) return 0;
+    pthread_mutex_lock(&g_subq.mu);
+    while (g_subq.tail - g_subq.head >= SUBQ_N) pthread_cond_wait(&g_subq.cv, &g_subq.mu);
+    g_subq.q[g_subq.tail++ % SUBQ_N] = (subq_ent){cb, signal, gate, fence};
+    if (signal > V.tl_enqueued) __atomic_store_n(&V.tl_enqueued, signal, __ATOMIC_RELEASE);
+    pthread_cond_signal(&g_subq.cv);
+    pthread_mutex_unlock(&g_subq.mu);
+    return 1;
+}
+void vka_submit_drain(void) {
+    if (!__atomic_load_n(&g_subq.enabled, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&g_subq.mu);
+    uint64_t want = g_subq.tail;
+    while (g_subq.done < want) pthread_cond_wait(&g_subq.done_cv, &g_subq.mu);
+    pthread_mutex_unlock(&g_subq.mu);
+}
+void vka_submit_wait(uint64_t fence) {
+    if (!fence || !__atomic_load_n(&g_subq.enabled, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&g_subq.mu);
+    while (!vka_hung() && __atomic_load_n(&V.tl_queued, __ATOMIC_ACQUIRE) < fence && g_subq.done < g_subq.tail)
+        pthread_cond_wait(&g_subq.done_cv, &g_subq.mu);
+    pthread_mutex_unlock(&g_subq.mu);
+}
+// PEANUTS end
 // The queue idle, bounded by the hang time: the timeline up to the last value handed to it (the present's copies wait for no more), then vkQueueWaitIdle for the rest.
 // A CPU wait on that value (vka_worker_cpu_wait): a gate the GPU is held at with nothing before it opens (the GPU would wait for this thread), as for any CPU fence wait.
 // Frame generation's teardown waited with vkQueueWaitIdle on the present thread while a gate held the queue and vka_gate_host_stall kept the gate's time from running:
 // Super Mario Bros. Wonder's program 1 hung when frame generation was switched on and off (the submission behind the gate never ran, the present never came back)
 int vka_queue_idle(void) {
     if (vka_hung()) return 0;
+    vka_submit_drain();
     uint64_t q = vka_fence_queued();
     VkSemaphoreWaitInfo wi = {VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &V.tl, .pValues = &q};
     int cw = q ? vka_worker_cpu_wait(q) : 0;
@@ -616,6 +698,10 @@ int vka_queue_idle(void) {
     return 1;
 }
 uint64_t vka_fence_queued(void) { return __atomic_load_n(&V.tl_queued, __ATOMIC_ACQUIRE); }
+uint64_t vka_fence_enqueued(void) {
+    uint64_t q = __atomic_load_n(&V.tl_queued, __ATOMIC_ACQUIRE), e = __atomic_load_n(&V.tl_enqueued, __ATOMIC_ACQUIRE);
+    return e > q ? e : q;
+}
 
 // ---------- Fences ----------
 // Fence n is reserved by the submission that signals timeline value n. The completion thread waits for the timeline, then runs that submission's CPU-side effects in order
@@ -1097,6 +1183,7 @@ VkCommandBuffer vka_up_point(VkCommandBuffer cb) {
 }
 void vka_up_flush(void) {
     if (g_ui < 0) return;
+    vka_submit_drain();   // PEANUTS: keep upload batches ordered after earlier async replay submits
     unsigned k = (unsigned)g_ui; g_ui = -1;
     VkCommandBuffer cb = g_ub[k].cb;
     vka_barrier(cb);   // everything the batch wrote, for every later submission on the queue

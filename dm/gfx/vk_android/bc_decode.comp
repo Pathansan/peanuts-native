@@ -128,40 +128,38 @@ void decode_bc1(uint w0, uint w1, uint px, uint py, uint bz, bool force_opaque, 
     }
 }
 
-uint decode_bc4_chan(uint w0, uint w1, bool is_signed, uint idx) {
-    int pal[8];
+void build_bc4_pal(uint w0, bool is_signed, out uint pal[8]) {
     if (is_signed) {
         int a0 = sign_extend(w0 & 0xFFu, 8);
         int a1 = sign_extend((w0 >> 8) & 0xFFu, 8);
-        pal[0] = a0; pal[1] = a1;
+        pal[0] = uint(a0) & 0xFFu; pal[1] = uint(a1) & 0xFFu;
         if (a0 > a1) {
-            for (int i = 0; i < 6; i++) pal[2 + i] = ((6 - i) * a0 + (1 + i) * a1) / 7;
+            for (int i = 0; i < 6; i++) pal[2 + i] = uint(((6 - i) * a0 + (1 + i) * a1) / 7) & 0xFFu;
         } else {
-            for (int i = 0; i < 4; i++) pal[2 + i] = ((4 - i) * a0 + (1 + i) * a1) / 5;
-            pal[6] = -128; pal[7] = 127;
+            for (int i = 0; i < 4; i++) pal[2 + i] = uint(((4 - i) * a0 + (1 + i) * a1) / 5) & 0xFFu;
+            pal[6] = 0x80u; pal[7] = 0x7Fu;
         }
     } else {
         int a0 = int(w0 & 0xFFu);
         int a1 = int((w0 >> 8) & 0xFFu);
-        pal[0] = a0; pal[1] = a1;
+        pal[0] = uint(a0); pal[1] = uint(a1);
         if (a0 > a1) {
-            for (int i = 0; i < 6; i++) pal[2 + i] = ((6 - i) * a0 + (1 + i) * a1) / 7;
+            for (int i = 0; i < 6; i++) pal[2 + i] = uint(((6 - i) * a0 + (1 + i) * a1) / 7);
         } else {
-            for (int i = 0; i < 4; i++) pal[2 + i] = ((4 - i) * a0 + (1 + i) * a1) / 5;
-            pal[6] = 0; pal[7] = 255;
+            for (int i = 0; i < 4; i++) pal[2 + i] = uint(((4 - i) * a0 + (1 + i) * a1) / 5);
+            pal[6] = 0u; pal[7] = 255u;
         }
     }
+}
+
+uint lookup_bc4_chan(uint w0, uint w1, uint pal[8], uint idx) {
     uint ab = 16u + idx * 3u;
     uint aw = (ab < 32u) ? (w0 >> ab) : (w1 >> (ab - 32u));
     if (ab < 32u && ab + 3u > 32u) aw |= w1 << (32u - ab);
-    return uint(pal[aw & 7u]) & 0xFFu;
+    return pal[aw & 7u];
 }
 
 // --- BC7 tables & decoder ---
-const uint kBc7ModeMask[8] = uint[8](
-    0x11111111u, // dummy
-    0u, 0u, 0u, 0u, 0u, 0u, 0u
-);
 
 // 64x 2-subset partitions packed as 16x 1-bit values (bits 0..15)
 const uint kPart2[64] = uint[64](
@@ -383,6 +381,7 @@ uint bc6h_finish_unquantize(int val, bool is_signed) {
     } else {
         int s = (val < 0) ? 0x8000 : 0;
         int av = (val < 0) ? -val : val;
+        if (av > 0x7FFF) av = 0x7FFF;
         return uint(s | ((av * 31) >> 5));
     }
 }
@@ -629,10 +628,12 @@ void main() {
     } else if (pc.dec == 11u || pc.dec == 12u) {
         bool is_s = (pc.dec == 12u);
         uint w0 = src.data[base], w1 = src.data[base + 1u];
+        uint pal[8];
+        build_bc4_pal(w0, is_s, pal);
         for (uint y = 0u; y < 4u && py + y < pc.h; y++) {
             uint row_w = 0u;
             for (uint x = 0u; x < 4u; x++) {
-                uint v = (px + x < pc.w) ? decode_bc4_chan(w0, w1, is_s, y * 4u + x) : 0u;
+                uint v = (px + x < pc.w) ? lookup_bc4_chan(w0, w1, pal, y * 4u + x) : 0u;
                 row_w |= v << (x * 8u);
             }
             dst.data[bz * pc.hslice + ((py + y) * pc.hw + px) / 4u] = row_w;
@@ -641,16 +642,19 @@ void main() {
         bool is_s = (pc.dec == 14u);
         uint r0 = src.data[base], r1 = src.data[base + 1u];
         uint g0 = src.data[base + 2u], g1 = src.data[base + 3u];
+        uint rpal[8], gpal[8];
+        build_bc4_pal(r0, is_s, rpal);
+        build_bc4_pal(g0, is_s, gpal);
         for (uint y = 0u; y < 4u && py + y < pc.h; y++) {
             uint lo = 0u, hi = 0u;
             for (uint x = 0u; x < 2u; x++) {
-                uint r = (px + x < pc.w) ? decode_bc4_chan(r0, r1, is_s, y * 4u + x) : 0u;
-                uint g = (px + x < pc.w) ? decode_bc4_chan(g0, g1, is_s, y * 4u + x) : 0u;
+                uint r = (px + x < pc.w) ? lookup_bc4_chan(r0, r1, rpal, y * 4u + x) : 0u;
+                uint g = (px + x < pc.w) ? lookup_bc4_chan(g0, g1, gpal, y * 4u + x) : 0u;
                 lo |= (r | (g << 8)) << (x * 16u);
             }
             for (uint x = 2u; x < 4u; x++) {
-                uint r = (px + x < pc.w) ? decode_bc4_chan(r0, r1, is_s, y * 4u + x) : 0u;
-                uint g = (px + x < pc.w) ? decode_bc4_chan(g0, g1, is_s, y * 4u + x) : 0u;
+                uint r = (px + x < pc.w) ? lookup_bc4_chan(r0, r1, rpal, y * 4u + x) : 0u;
+                uint g = (px + x < pc.w) ? lookup_bc4_chan(g0, g1, gpal, y * 4u + x) : 0u;
                 hi |= (r | (g << 8)) << ((x - 2u) * 16u);
             }
             uint widx = bz * pc.hslice + ((py + y) * pc.hw + px) / 2u;

@@ -26,14 +26,17 @@ def env_calls(text):
 
 
 def rules():
-    """{key: driver word} of the rules in vka_auto.h"""
+    """{key: list of driver words} of the rules in vka_auto.h"""
     src = (VKA / 'vka_auto.h').read_text()
     body = src[src.index('static inline int vka_auto_rules'):src.index('#undef VKA_AUTO_ADD')]
     out = {}
     for m in re.finditer(r'VKA_AUTO_ADD\((.*?),\s*"(DM_VK_[A-Z0-9_]+)"', body):
         cond = m.group(1)
-        word = 'Turnip' if re.search(r'\bt\b', cond) else "Qualcomm" if re.search(r'\bq\b|qcom_old', cond) else 'PowerVR' if re.search(r'\bp\b', cond) else None
-        out[m.group(2)] = word
+        words = []
+        if re.search(r'\bt\b', cond): words.append('Turnip')
+        if re.search(r'\bq\b|qcom_old', cond): words.append('Qualcomm')
+        if re.search(r'\bp\b', cond): words.append('PowerVR')
+        out[m.group(2)] = words
     return out
 
 
@@ -52,12 +55,13 @@ class AutoDefaults(unittest.TestCase):
         src = '\n'.join(p.read_text() for p in VKA.glob('*.c'))
         rows = {x['name']: x for x in A.load()}
         bad = []
-        for key, word in rules().items():
-            if word is None: bad.append(f'{key}: rule keys on no driver')
+        for key, words in rules().items():
+            if not words: bad.append(f'{key}: rule keys on no driver')
             if f'"{key}"' not in src: bad.append(f'{key}: no vk_android source reads it')
             row = rows.get(key)
             if not row: bad.append(f'{key}: no docs/advanced_settings.tsv row'); continue
-            if word and word.lower() not in row['default'].lower(): bad.append(f'{key}: advanced_settings.tsv default text does not name {word} ({row["default"]!r})')
+            for word in words:
+                if word.lower() not in row['default'].lower(): bad.append(f'{key}: advanced_settings.tsv default text does not name {word} ({row["default"]!r})')
         self.assertEqual(bad, [])
 
     def test_env_calls_parser(self):

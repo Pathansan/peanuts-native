@@ -34,14 +34,7 @@ static inline uint8_t rev8(uint8_t b) {
     return (uint8_t)(((b & 0xAAu) >> 1) | ((b & 0x55u) << 1));
 }
 
-static void put_bits_le(uint8_t *blk, int bit_pos, uint64_t val, int nbits) {
-    for (int i = 0; i < nbits; i++) {
-        if ((val >> i) & 1ull) blk[(bit_pos + i) >> 3] |= (uint8_t)(1u << ((bit_pos + i) & 7));
-    }
-}
-
 static void encode_astc4x4_rgba8(const uint8_t rgba[16 * 4], uint8_t out[16]) {
-    std::memset(out, 0, 16);
     bool solid = true, opaque = (rgba[3] == 255);
     for (int i = 1; i < 16; i++) {
         if (rgba[i * 4 + 3] != 255) opaque = false;
@@ -49,8 +42,8 @@ static void encode_astc4x4_rgba8(const uint8_t rgba[16 * 4], uint8_t out[16]) {
     }
     if (solid) {
         // Void-Extent LDR: modeBits 0x5FC + bit11=1 -> 0xDFC, 4x 13-bit 0x1FFF, then RGBA16.
-        put_bits_le(out, 0, 0xDFCull, 12);
-        for (int i = 0; i < 4; i++) put_bits_le(out, 12 + i * 13, 0x1FFFull, 13);
+        const uint64_t hdr = 0xFFFFFFFFFFFFFDFCull;
+        std::memcpy(out, &hdr, 8);
         for (int c = 0; c < 4; c++) {
             uint16_t v = (uint16_t)rgba[c] * 257u;
             out[8 + c * 2] = (uint8_t)(v & 0xFFu);
@@ -132,14 +125,16 @@ static void encode_astc4x4_rgba8(const uint8_t rgba[16 * 4], uint8_t out[16]) {
         }
     }
 
-    // Header: 11-bit mode (0x53 opaque 3-bit, 0x42 alpha 2-bit), 2-bit parts=0, 4-bit CEM (8 or 12).
-    put_bits_le(out, 0, opaque ? 0x53ull : 0x42ull, 11);
-    put_bits_le(out, 11, 0ull, 2);
-    put_bits_le(out, 13, opaque ? 8ull : 12ull, 4);
-    for (int c = 0; c < nch; c++) {
-        put_bits_le(out, 17 + c * 16, (uint64_t)e0[c], 8);
-        put_bits_le(out, 25 + c * 16, (uint64_t)e1[c], 8);
-    }
+    // Header: 11-bit mode (0x53 opaque 3-bit, 0x42 alpha 2-bit), 2-bit parts=0, 4-bit CEM (8 or 12),
+    // followed by 8-bit endpoints packed directly into two little-endian 64-bit words.
+    uint64_t lo = (opaque ? 0x53ull : 0x42ull) | ((opaque ? 8ull : 12ull) << 13)
+                | ((uint64_t)e0[0] << 17) | ((uint64_t)e1[0] << 25)
+                | ((uint64_t)e0[1] << 33) | ((uint64_t)e1[1] << 41)
+                | ((uint64_t)e0[2] << 49) | (((uint64_t)e1[2] & 0x7Full) << 57);
+    uint64_t hi = (uint64_t)e1[2] >> 7;
+    if (!opaque) hi |= ((uint64_t)e0[3] << 1) | ((uint64_t)e1[3] << 9);
+    std::memcpy(out, &lo, 8);
+    std::memcpy(out + 8, &hi, 8);
 
     // Pack weights LSB-first, then bit-reverse into top bytes [15..10/12] of ASTC block.
     const int wbits = opaque ? 3 : 2;
@@ -242,8 +237,9 @@ class BcWorkerPool {
 
 void dispatch_rows(uint32_t bx_n, uint32_t by_n, BcWorkerPool::RowFn fn, void *ctx) {
     if (by_n >= 16u && (size_t)bx_n * by_n >= 512u) {
-        static BcWorkerPool pool;
-        pool.run(by_n, fn, ctx);
+        // Immortal singleton avoids joining worker threads during Android bionic __cxa_finalize at exit.
+        static BcWorkerPool *pool = new BcWorkerPool();
+        pool->run(by_n, fn, ctx);
     } else {
         fn(ctx, 0u, by_n);
     }

@@ -119,6 +119,7 @@ static void bc_gpu_record(VkCommandBuffer cb, uint8_t dec, const vka_span *src, 
     vk.vkCmdPushDescriptorSetKHR(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_bc_gpu_layout, 0, 2, writes);
     vk.vkCmdPushConstants(cb, g_bc_gpu_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
     vk.vkCmdDispatch(cb, (bx + 7u) / 8u, (by + 7u) / 8u, z);
+    vka_dyn_invalidate();   // PEANUTS: compute bind/push above disturbs set 0; next game dispatch must re-push
     VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
     vk.vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
 }
@@ -1499,6 +1500,7 @@ static int res_level(vka_img *im, uint32_t i, uint32_t band_rows, uint64_t band_
 // The bound tiles of bands [k, k1) of image level i, layer ly from staging s (rows from block row y0 at pitch): one copy region per run of bound tiles in a band
 static void copy_bound(vka_img *im, VkCommandBuffer cb, const vka_span *s, uint32_t i, uint32_t ly, uint32_t w, uint32_t h, size_t pitch, uint32_t band_rows, uint32_t k, uint32_t k1, uint32_t y0) {
     const vka_fmt *f = &im->f; uint32_t ntx = rs_ntx(im, i), bx = (w + f->bw - 1) / f->bw;
+    uint32_t row_texels = f->bpb ? (uint32_t)(pitch / f->bpb) * f->bw : bx * f->bw;
     VkBufferImageCopy rg[32]; uint32_t n = 0;
     for (uint32_t kk = k; kk < k1; kk++) {
         uint32_t r0 = kk * band_rows, py0 = r0 * f->bh; if (py0 >= h) break;
@@ -1507,7 +1509,7 @@ static void copy_bound(vka_img *im, VkCommandBuffer cb, const vka_span *s, uint3
             for (t1 = tx; t1 < ntx && vks_tile_bound(im->rs, i, ly, t1, kk); t1++) {}
             if (t1 == tx) continue;
             uint32_t px0 = tx * im->rs_tw, px1 = t1 * im->rs_tw > w ? w : t1 * im->rs_tw;
-            rg[n++] = (VkBufferImageCopy){s->off + (VkDeviceSize)(r0 - y0) * pitch + (VkDeviceSize)(px0 / f->bw) * f->bpb, bx * f->bw, (py1 - py0 + f->bh - 1) / f->bh * f->bh,
+            rg[n++] = (VkBufferImageCopy){s->off + (VkDeviceSize)(r0 - y0) * pitch + (VkDeviceSize)(px0 / f->bw) * f->bpb, row_texels, (py1 - py0 + f->bh - 1) / f->bh * f->bh,
                                           {im->aspect, i, ly, 1}, {(int32_t)px0, (int32_t)py0, 0}, {px1 - px0, py1 - py0, 1}};
             if (n == 32) { vk.vkCmdCopyBufferToImage(cb, s->buf, im->img, VK_IMAGE_LAYOUT_GENERAL, n, rg); n = 0; }
         }
@@ -1583,7 +1585,7 @@ static void upload_sparse_parts(vka_img *im, VkCommandBuffer cb, uint64_t gen, u
                     if (so + sl > off + len) sl = off + len - so;
                     if (sl > cap) { free(part); cap = sl; if (!(part = malloc(cap))) { VRED("sparse texture serial %llu: copy of %llu bytes not allocated", (unsigned long long)im->serial, (unsigned long long)sl); goto out; } }
                     mapped += sl - nvn_sparse_copy(im->vpool, part, mem + so, sl);
-                    if (is_astc(f->vk)) astc_zero_blocks(part, sl);
+                    if (!f->dec && is_astc(f->vk)) astc_zero_blocks(part, sl);
                     vka_span src_s = {0};
                     if (use_gpu && !vka_scratch(gsz, bc_gpu_align(), &src_s)) use_gpu = 0;
                     uint8_t *dst = use_gpu ? src_s.ptr : (f->dec ? pn_bc_ensure(&gtmp, &gtmp_cap, gsz) : s.ptr);
@@ -3875,10 +3877,10 @@ static VkImageView view_of(const treg_ent *e, vka_img *im, int vt_want, int stor
     else if (v && v->set_swizzle) m = (VkComponentMapping){swz1(v->swz[0]), swz1(v->swz[1]), swz1(v->swz[2]), swz1(v->swz[3])};
     else if (e->t.set_swz) m = (VkComponentMapping){swz1(e->t.swz & 7), swz1(e->t.swz >> 3 & 7), swz1(e->t.swz >> 6 & 7), swz1(e->t.swz >> 9 & 7)};
     else { int fmt = v && v->set_format ? v->format : e->t.d.format; if (fmt == 0x37 || fmt == 0x6D || fmt == 0x6E || fmt == 0x6F || fmt == 0x70 || (fmt >= 0x71 && fmt <= 0x78) || fmt == 0x99 || fmt == 0x9B) m.a = VK_COMPONENT_SWIZZLE_ONE; }
-    if (!storage && ((m.r && m.r != 3) || (m.g && m.g != 4) || (m.b && m.b != 5) || (m.a && m.a != 6)) && getenv("PN_PVRC_LOG_DIAG") && atoi(getenv("PN_PVRC_LOG_DIAG")) != 0) {
+    if (!storage && ((m.r && m.r != 3) || (m.g && m.g != 4) || (m.b && m.b != 5) || (m.a && m.a != 6)) && VKA_ENV("PN_PVRC_LOG_DIAG", 0)) {
         static _Atomic int n_swz; if (atomic_fetch_add(&n_swz, 1) < 32) VLOG("[diag] view swizzle: serial=%llu nvn_fmt=%#x vk=%d swz=(%d,%d,%d,%d)", (unsigned long long)im->serial, (unsigned)(v && v->set_format ? v->format : e->t.d.format), (int)im->f.vk, (int)m.r, (int)m.g, (int)m.b, (int)m.a);
     }
-    if (!storage && getenv("PN_PVRC_ID_SWIZZLE") && atoi(getenv("PN_PVRC_ID_SWIZZLE")) != 0) m = (VkComponentMapping){0};
+    if (!storage && VKA_ENV("PN_PVRC_ID_SWIZZLE", 0)) m = (VkComponentMapping){0};
     VkImageViewType vt = vt_want >= 0 ? (VkImageViewType)vt_want : view_type(tgt, na);
     // What the image's type lets the view be (img_create: 3D for a 3D target, 1D for the 1D targets, cube-compatible for square 2D images of whole cubes).
     // PEANUTS: a 3D image also takes a 2D or 2D-array view of one or more of its depth slices (img_create's VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, Vulkan 1.1

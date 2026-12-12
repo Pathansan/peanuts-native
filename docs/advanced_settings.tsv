@@ -519,7 +519,7 @@ DM_VK_CS_IMG_ALIAS	developer	Graphics			text			both
 DM_VK_CS_LANE	developer	Performance			text			both						
 DM_VK_CS_LANE_MEM_MB	developer	Performance			text			both						
 DM_VK_CS_SHARED_OVER	developer	Diagnostics			text			both						
-DM_VK_CS_WARM	developer	Performance			text		1 on Turnip, 0 elsewhere; DM_VK_CS_WARM=1 forces it on	both						
+DM_VK_CS_WARM	developer	Performance			text		1 on Turnip and PowerVR, 0 elsewhere; DM_VK_CS_WARM=1 forces it on	both						
 DM_VK_CS_WARM_MAX	developer	Performance			text			both						
 DM_VK_CS_WARM_STOP_MS	developer	Performance			text			both						
 DM_VK_CUBE_VIEW_FIX	developer	Graphics			text			both						
@@ -735,7 +735,7 @@ DM_VK_PSO_PREP_MIN_AVAIL_MB	developer	Memory			text			both
 DM_VK_PSO_PREP_THREADS	developer	Performance			text			both						
 DM_VK_PSO_SLOTS	developer	Performance			text		1 with Turnip, 4 with other drivers	both						
 DM_VK_PUSH_DEDUP	developer	Graphics			text			both						
-DM_VK_PUSH_DELTA	developer	Diagnostics			text		1 on Turnip and Qualcomm, 0 on other drivers	both						
+DM_VK_PUSH_DELTA	developer	Diagnostics			text		1 on Turnip, Qualcomm, and PowerVR, 0 on other drivers	both						
 DM_VK_PUSH_DESC	developer	Diagnostics			text		Per profile: 0 (off) with Qualcomm's driver before 512.800 when the game profile asks for it, 1 (on) otherwise	both						
 DM_VK_PVR_BC_FIX	developer	Graphics			text		1 with PowerVR's driver, 0 elsewhere	both						
 DM_VK_PVR_FF_FIX	developer	Graphics			text		2 with PowerVR's driver, 0 elsewhere	both						
@@ -761,6 +761,7 @@ DM_VK_REMAP_SPV	internal	Diagnostics			text			both						test harness
 DM_VK_REPLAY_NICE	developer	Graphics			text			both						
 DM_VK_ROWS	developer	Graphics			text			both						
 DM_VK_RP_AREA	developer	Graphics			text			both						
+DM_VK_RS_NO_FETCH_MIX	developer	Diagnostics			text			both						
 DM_VK_RT_LOG	developer	Diagnostics			text			both						
 DM_VK_RT_LOG_LINES	developer	Diagnostics			text			both						
 DM_VK_SAMP_LOG	developer	Diagnostics			text			both						
@@ -798,10 +799,14 @@ DM_VK_STORAGE_FIRST_USE	developer	Graphics			text			both
 DM_VK_STRETCH	developer	Graphics			text			both						
 DM_VK_SUBGROUP_GS	developer	Graphics			text		0 (one-lane geometry subgroups) with Turnip, 1 with other drivers	both						
 DM_VK_SUBGROUP_PIN	developer	Performance			text			both						
+DM_VK_SUBMIT_TH	developer	Performance			text		1 with PowerVR's driver, 0 elsewhere	both						
 DM_VK_SWAP_RB	developer	Diagnostics			text			both						
 DM_VK_SYNCLOG	developer	Diagnostics			text			both						
 DM_VK_TABLE_POOL	developer	Memory			text			both						
 DM_VK_TABLE_PREMAKE	developer	Graphics			text			both						
+DM_VK_TBDR_LOAD_DC	developer	Performance			text			both						
+DM_VK_TBDR_LOG	developer	Diagnostics			text			both						
+DM_VK_TBDR_STORE_DC	developer	Performance			text			both						
 DM_VK_TBUF	developer	Graphics			text			both						
 DM_VK_TBUF_COPY	developer	Graphics			text		Per profile: 0 (off) when the game profile sets tbuf_copy off, 1 (on) otherwise	both						
 DM_VK_TBUF_GW	developer	Graphics			text			both						
@@ -822,6 +827,8 @@ DM_VK_TEX_STATS_DRAWS	developer	Diagnostics			text			both
 DM_VK_TEX_STATS_LINES	developer	Diagnostics			text			both						
 DM_VK_TEX_STATS_TABLE	developer	Diagnostics			text			both						
 DM_VK_TEX_TRACK	developer	Diagnostics			text			both						
+DM_VK_TF_BATCH	developer	Performance			text			both						
+DM_VK_TF_DIRECT	developer	Performance			text			both						
 DM_VK_TILED_WB	developer	Diagnostics			text			both						Rendered texture storage A/B test
 DM_VK_TL_HOST	developer	Graphics			text			both						
 DM_VK_TL_POLL	developer	Diagnostics			text			both						

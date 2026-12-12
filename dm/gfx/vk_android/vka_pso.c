@@ -551,11 +551,11 @@ static int pstate_fill(pstate *P, vka_shader *const sh[VKA_NSTAGE], const vka_la
             else if (!w && atomic_fetch_add(&nn, 1) < 4) VLOG("depth-only blend: pixel shader %016llx writes no colour and has no fixed-point target it writes: drawn as asked", (unsigned long long)sh[1]->key);
         }
     }
-    if (sh[1] && getenv("PN_PVRC_ZERO_ATT")) {
+    int diag_za = VKA_ENV("PN_PVRC_ZERO_ATT", -1);
+    if (diag_za >= 0 && sh[1]) {
         uint64_t fk = sh[1]->key;
         if (fk == 0xb7a1b218f3566864ULL || fk == 0x6ecb594e764100a2ULL || fk == 0x25e8e57a8bfdfbeeULL || fk == 0xacb7e105025372ebULL || fk == 0xf57fa70a7190df7bULL) {
-            int att = atoi(getenv("PN_PVRC_ZERO_ATT"));
-            if (att >= 0 && att < k->ncolor && att < 8) P->cb[att].colorWriteMask = 0;
+            if (diag_za < k->ncolor && diag_za < 8) P->cb[diag_za].colorWriteMask = 0;
         }
     }
     P->bs = (VkPipelineColorBlendStateCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .logicOpEnable = k->logic_en, .logicOp = (VkLogicOp)k->logic_op, .attachmentCount = k->ncolor, .pAttachments = P->cb};

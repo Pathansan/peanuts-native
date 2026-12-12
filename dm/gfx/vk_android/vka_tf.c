@@ -212,14 +212,17 @@ vka_shader *vka_tf_capture(vka_shader *const sh[VKA_NSTAGE], const vka_dstate *d
     A.mask = 0; A.direct = 0; A.ch = -1;
     if (VKA_ENV("DM_VK_TF_DIRECT", 1)) {
         int ok = 1;
+        VkBuffer dbufs[4] = {0}; VkDeviceSize doffs[4] = {0}; uint32_t dmask = 0;
         for (int b = 0; b < 4; b++) if (L->stride[b]) {
             VkBuffer db; VkDeviceSize dof;
             if (vka_gpu_addr_run(d->tf[b].addr + g_off[b], A.len[b], &db, &dof) >= A.len[b] && !(dof & 3)) {
-                A.bufs[b] = db; A.off[b] = dof; A.mask |= 1u << b;
+                dbufs[b] = db; doffs[b] = dof; dmask |= 1u << b;
             } else { ok = 0; break; }
         }
-        if (ok && A.mask) A.direct = 1;
-        else A.mask = 0;
+        if (ok && dmask) {
+            A.direct = 1; A.mask = dmask;
+            memcpy(A.bufs, dbufs, sizeof A.bufs); memcpy(A.off, doffs, sizeof A.off);
+        }
     }
     if (!A.direct) {
         // Staging memory is free again once the pass that captured into it has ended (vka_tf_flush): end it when this capture does not fit behind the earlier ones
@@ -319,13 +322,14 @@ void vka_tf_state(const p_tf_state *s, VkCommandBuffer cb) {
             int idx = -1;
             for (int i = 0; i < g_nctl; i++) if (g_ctl_pend[i].ctl == s->ctl) { idx = i; break; }
             if (idx < 0) {
-                if (g_nctl == NCTL) vka_rp_end();
+                if (g_nctl == NCTL) { vka_rp_end(); if (g_nctl == NCTL) vka_tf_flush(cb); }
                 idx = g_nctl++;
             }
             g_ctl_pend[idx].ctl = s->ctl;
             uint32_t st[8] = {(uint32_t)g_off[0], (uint32_t)g_off[1], (uint32_t)g_off[2], (uint32_t)g_off[3], g_verts, 1, 0, 0};
             memcpy(g_ctl_pend[idx].st, st, 32);
         }
+        if (!vka_rp_on()) vka_tf_flush(cb);
         return;
     }
     g_tf_defer_bar = 1; g_tf_bar_owed = 0;   // PEANUTS(upstream-candidate)

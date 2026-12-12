@@ -127,6 +127,7 @@ typedef struct {
     pthread_mutex_t qmu;                            // the queue is shared by the submit and present threads
     int sparse_res;                                 // sparse residency images can be made (vka_sparse.c): binding on the queue, 2D residency, standard block shape, strict non-resident reads
     uint64_t tl_queued;                             // the highest timeline value a vkQueueSubmit so far signals (under qmu): what a later submission on the queue may wait for
+    uint64_t tl_enqueued;                           // PEANUTS: highest timeline value handed to the async submit thread (DM_VK_SUBMIT_TH)
     int tl_host;                                    // the GPU signals no timeline: submissions get fences and the host signals their values (vka_dev.c "Host-signalled timelines")
 } vka_dev;
 extern vka_dev V;
@@ -146,6 +147,9 @@ struct AHardwareBuffer *vka_gl_ahb(uint64_t serial);   // PEANUTS: the AHardware
 uint32_t vka_mem_type(uint32_t bits, VkMemoryPropertyFlags want, VkMemoryPropertyFlags avoid);
 VkResult vka_submit(VkCommandBuffer cb, uint64_t signal, uint32_t nwait, const VkSemaphore *wait, const uint64_t *wait_vals, const VkPipelineStageFlags *stages, VkSemaphore bin_signal);
 VkResult vka_submit_fence(VkCommandBuffer cb, uint64_t signal, VkFence fence, uint64_t gate);   // (vka_exec.c: an unsignalled commit's own fence; gate: the gate value it waits for, 0 = none)
+int vka_submit_async(VkCommandBuffer cb, uint64_t signal, VkFence fence, uint64_t gate);        // PEANUTS: DM_VK_SUBMIT_TH: 1 = queued on vk-submit thread, 0 = off (submit inline)
+void vka_submit_drain(void);                                                                    // PEANUTS: wait until every queued async submit has been handed to vkQueueSubmit
+void vka_submit_wait(uint64_t fence);                                                           // PEANUTS: wait until V.tl_queued >= fence (present thread before touching V.qmu)
 // Gates (vka_dev.c): the GPU waits for an event word the CPU sets (vka_qsched.h "Waits for the CPU"). vka_gate_add: a gate on word w (the NVN predicate mode / value) for the
 // submission of fence, returns the gate semaphore value the replay's next submission waits for (0: none made, park instead); park_ns: its time (0: none).
 // vka_gate_poll: open the gates that hold now (in order; any thread: nvnEventSignal calls it). vka_gate_cpu_wait: a CPU thread is about to wait for fence: the gates
@@ -166,6 +170,7 @@ VkResult vka_host_signal(VkSemaphore s, uint64_t v);   // the host's own signal 
 uint64_t vka_fence_next(void);                      // reserve the next fence value (submit thread)
 uint64_t vka_fence_last(void);                      // the last fence reserved (its submission may still be recording on another thread)
 uint64_t vka_fence_queued(void);                    // the last fence handed to the queue: the most a submission (the present's) may wait for without a wait-before-signal on its own queue
+uint64_t vka_fence_enqueued(void);                  // PEANUTS: latest fence handed to vk-submit (or vka_fence_queued when DM_VK_SUBMIT_TH=0)
 // The replay (vka_exec.c), entered by the replay worker (vka_worker.c) or inline by the mtl_* calls of the submitting thread
 void vka_rp_sub_begin(uint64_t reserved);   // PEANUTS: the worker's fence, or zero for an inline submission that reserves at commit
 void vka_rp_sub_cont(int on);   // the next vka_rp_sub_begin goes on with a submission cut at a GPU wait (vka_worker.c): its texture work was done at its first part
@@ -670,7 +675,7 @@ void vka_rp_end(void);
 void vka_tbdr_end(int reason);   // 0=rt_diff,1=bar_haz,2=ub_haz,3=dloop,4=images,5=chunk,6=clear,7=barrier,8=state,9=other
 void vka_tbdr_op(int kind);      // 0=cc,1=cc_mask,2=cds,3=ctex,4=b2t,5=t2b,6=t2t
 void vka_rp_exec_pos(const uint8_t *p);   // PEANUTS: current op_hdr in vka_exec.c (TBDR STORE_OP_DONT_CARE lookahead)
-uint32_t vka_exec_store_dc(vka_img *const im[9], uint32_t cand_mask);   // PEANUTS: forward op_hdr scan for STORE_OP_DONT_CARE
+uint32_t vka_exec_store_dc(vka_img *const im[9], uint32_t cand_mask, int *chunk_split);   // PEANUTS: forward op_hdr scan for STORE_OP_DONT_CARE
 int vka_rp_split_ok(const p_set_rt *rt, int has_rt);
 void vka_draw_cb_switch(VkCommandBuffer cb);
 void vka_dyn_invalidate(void);                       // the draws' dynamic state is set again in full at the next draw (another pipeline was bound)

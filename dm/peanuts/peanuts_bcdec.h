@@ -27,7 +27,7 @@ static inline int pn_bc_gbpb(uint8_t dec, int bpb) {
 static inline void pn_bc_fmt_fallback(int nf, int astc_ok, int sw_missing, VkFormat *vk_fmt, int *bpb, int *bw, int *bh, uint8_t *dec) {
     int mode = pn_bc_transcode_mode();
     int gpu_rgb = (mode == 1);
-    if (!pn_decode_bc_rows && mode == 0) return;
+    if (!pn_decode_bc_rows && (mode == 0 || !PN_HAS_BC_GPU_SPV)) return;
     if (nf == 0x4d || nf == 0x4e) {
         const char *a = getenv("PN_PVRC_BC7_ASTC");
         int use_astc = !gpu_rgb && astc_ok && (!a || atoi(a) != 0);
@@ -67,5 +67,6 @@ static inline uint8_t *pn_bc_ensure(uint8_t **buf, uint64_t *cap, size_t need) {
 }
 
 static inline void pn_bc_decode_slices(uint8_t dec, const uint8_t *src, uint8_t *dst, size_t gslice, size_t hslice, uint32_t w, uint32_t h, uint32_t z) {
+    if (!pn_decode_bc_rows) return;
     for (uint32_t i = 0; i < z; i++) pn_decode_bc_rows(dec, src + (size_t)i * gslice, dst + (size_t)i * hslice, w, h);
 }

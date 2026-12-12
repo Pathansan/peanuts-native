@@ -442,7 +442,7 @@ static uint64_t g_bar_in, g_bar_kept, g_bar_late;
 int vka_rp_on(void) { return R.on; }
 void vka_rp_end(void) {
     if (PC.n) pc_flush();
-    if (!R.on) return;
+    if (!R.on) { if (g_cb && vka_tf_pending()) vka_tf_flush(g_cb); return; }
     if (g_zlog_pass && zlog_room()) VLOG("zlog pass %llu end", (unsigned long long)vka_n_rp);
     g_zlog_pass = 0;
     vka_oq_pass_end();   // an occlusion query active in the pass ends inside it
@@ -455,27 +455,27 @@ void vka_rp_end(void) {
     vka_barrier_stages(g_cb, src, acc, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     // PEANUTS end
     vka_xp_ts(g_cb, 1);
-    if (getenv("PN_PVRC_PEEK_C2") && R.full_w == 1920 && R.full_h == 1080 && R.nci >= 4 && R.cf[1] == 43 && R.cf[2] == 37) {
-        static uint8_t *pptr; static uint64_t pframe; static int pdone;
-        if (!pptr && vka_frame() >= 850) {
+    if (VKA_ENV("PN_PVRC_PEEK_C2", 0) && R.full_w == 1920 && R.full_h == 1080 && R.nci >= 4 && R.cf[1] == 43 && R.cf[2] == 37) {
+        static uint8_t *pptr; static uint64_t pframe; static int pdone; static VkBuffer pbuf; static VkDeviceMemory pmem;
+        if (!pptr && !pdone && vka_frame() >= 850) {
             VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE;
             VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 128, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
             if (vk.vkCreateBuffer(V.dev, &bci, NULL, &buf) == VK_SUCCESS) {
                 VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, buf, &mr);
                 VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
                 if (vk.vkAllocateMemory(V.dev, &mai, NULL, &mem) == VK_SUCCESS && vk.vkBindBufferMemory(V.dev, buf, mem, 0) == VK_SUCCESS && vk.vkMapMemory(V.dev, mem, 0, 128, 0, (void **)&pptr) == VK_SUCCESS) {
-                    pframe = vka_frame();
+                    pbuf = buf; pmem = mem; pframe = vka_frame();
                     VkBufferImageCopy rg[4] = {
                         {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {250, 500, 0}, {1, 1, 1}},
                         {4, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {520, 420, 0}, {1, 1, 1}},
                         {8, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {960, 800, 0}, {1, 1, 1}},
                         {12, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {960, 650, 0}, {1, 1, 1}},
                     };
-                    for (int ci = 0; ci < 4; ci++) {
+                    for (int ci = 0; ci < 4; ci++) if (R.cim[ci] && R.cim[ci]->f.bpb == 4) {
                         for (int ri = 0; ri < 4; ri++) rg[ri].bufferOffset = (VkDeviceSize)(ci * 16 + ri * 4);
                         vk.vkCmdCopyImageToBuffer(g_cb, R.cim[ci]->img, VK_IMAGE_LAYOUT_GENERAL, buf, 4, rg);
                     }
-                }
+                } else { if (buf) vk.vkDestroyBuffer(V.dev, buf, NULL); if (mem) vk.vkFreeMemory(V.dev, mem, NULL); }
             }
         } else if (pptr && !pdone && vka_frame() >= pframe + 10) {
             pdone = 1;
@@ -484,53 +484,58 @@ void vka_rp_end(void) {
                 VLOG("[diag] peek c%d hut=(%u,%u,%u,%u) tree=(%u,%u,%u,%u) sand=(%u,%u,%u,%u) char=(%u,%u,%u,%u)", ci + 1,
                      q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15]);
             }
+            vk.vkUnmapMemory(V.dev, pmem); vk.vkDestroyBuffer(V.dev, pbuf, NULL); vk.vkFreeMemory(V.dev, pmem, NULL);
+            pptr = NULL; pbuf = VK_NULL_HANDLE; pmem = VK_NULL_HANDLE;
         }
     }
-    if (getenv("PN_PVRC_PEEK_C2") && R.full_w == 1920 && R.full_h == 1080 && R.nci >= 1 && R.cf[0] == 122) {
-        static uint8_t *lptr; static uint64_t lframe; static int ldone;
-        if (!lptr && vka_frame() >= 850) {
+    if (VKA_ENV("PN_PVRC_PEEK_C2", 0) && R.full_w == 1920 && R.full_h == 1080 && R.nci >= 1 && R.cf[0] == 122) {
+        static uint8_t *lptr; static uint64_t lframe; static int ldone; static VkBuffer lbuf; static VkDeviceMemory lmem;
+        if (!lptr && !ldone && vka_frame() >= 850) {
             VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE;
             VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 64, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
             if (vk.vkCreateBuffer(V.dev, &bci, NULL, &buf) == VK_SUCCESS) {
                 VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, buf, &mr);
                 VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
                 if (vk.vkAllocateMemory(V.dev, &mai, NULL, &mem) == VK_SUCCESS && vk.vkBindBufferMemory(V.dev, buf, mem, 0) == VK_SUCCESS && vk.vkMapMemory(V.dev, mem, 0, 64, 0, (void **)&lptr) == VK_SUCCESS) {
-                    lframe = vka_frame();
+                    lbuf = buf; lmem = mem; lframe = vka_frame();
                     VkBufferImageCopy rg[3] = {
                         {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {250, 500, 0}, {1, 1, 1}},
                         {4, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {520, 420, 0}, {1, 1, 1}},
                         {8, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {960, 650, 0}, {1, 1, 1}},
                     };
-                    vk.vkCmdCopyImageToBuffer(g_cb, R.cim[0]->img, VK_IMAGE_LAYOUT_GENERAL, buf, 3, rg);
-                }
+                    if (R.cim[0] && R.cim[0]->f.bpb <= 4) vk.vkCmdCopyImageToBuffer(g_cb, R.cim[0]->img, VK_IMAGE_LAYOUT_GENERAL, buf, 3, rg);
+                } else { if (buf) vk.vkDestroyBuffer(V.dev, buf, NULL); if (mem) vk.vkFreeMemory(V.dev, mem, NULL); }
             }
         } else if (lptr && !ldone && vka_frame() >= lframe + 10) {
             ldone = 1;
             uint32_t *u = (uint32_t *)lptr;
             VLOG("[diag] peek light_out raw hut=%#x tree=%#x char=%#x", u[0], u[1], u[2]);
+            vk.vkUnmapMemory(V.dev, lmem); vk.vkDestroyBuffer(V.dev, lbuf, NULL); vk.vkFreeMemory(V.dev, lmem, NULL);
+            lptr = NULL; lbuf = VK_NULL_HANDLE; lmem = VK_NULL_HANDLE;
         }
     }
-    if (getenv("PN_PVRC_BOTW_PEEK") && R.full_w >= 1024 && R.full_h >= 576 && R.nci >= 6 && R.cf[0] == 37 && R.cf[1] == 43) {
-        static uint8_t *bptr; static uint64_t bframe; static int bdone;
-        if (!bptr && vka_frame() >= 400) {
+    if (VKA_ENV("PN_PVRC_BOTW_PEEK", 0) && R.full_w >= 1024 && R.full_h >= 576 && R.nci >= 6 && R.cf[0] == 37 && R.cf[1] == 43) {
+        static uint8_t *bptr; static uint64_t bframe; static int bdone; static VkBuffer bbuf; static VkDeviceMemory bmem;
+        if (!bptr && !bdone && vka_frame() >= 400) {
             VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE;
             VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 128, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
             if (vk.vkCreateBuffer(V.dev, &bci, NULL, &buf) == VK_SUCCESS) {
                 VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, buf, &mr);
                 VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
                 if (vk.vkAllocateMemory(V.dev, &mai, NULL, &mem) == VK_SUCCESS && vk.vkBindBufferMemory(V.dev, buf, mem, 0) == VK_SUCCESS && vk.vkMapMemory(V.dev, mem, 0, 128, 0, (void **)&bptr) == VK_SUCCESS) {
-                    bframe = vka_frame();
+                    bbuf = buf; bmem = mem; bframe = vka_frame();
+                    memset(bptr, 0, 128);
                     VkBufferImageCopy rg[4] = {
                         {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {640, 360, 0}, {1, 1, 1}},
                         {4, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {512, 370, 0}, {1, 1, 1}},
                         {8, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {300, 460, 0}, {1, 1, 1}},
                         {12, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {200, 200, 0}, {1, 1, 1}},
                     };
-                    for (int ci = 0; ci < 6; ci++) {
+                    for (int ci = 0; ci < 6; ci++) if (R.cim[ci] && R.cim[ci]->f.bpb <= 4) {
                         for (int ri = 0; ri < 4; ri++) rg[ri].bufferOffset = (VkDeviceSize)(ci * 16 + ri * 4);
                         vk.vkCmdCopyImageToBuffer(g_cb, R.cim[ci]->img, VK_IMAGE_LAYOUT_GENERAL, buf, 4, rg);
                     }
-                }
+                } else { if (buf) vk.vkDestroyBuffer(V.dev, buf, NULL); if (mem) vk.vkFreeMemory(V.dev, mem, NULL); }
             }
         } else if (bptr && !bdone && vka_frame() >= bframe + 10) {
             bdone = 1;
@@ -539,31 +544,35 @@ void vka_rp_end(void) {
                 VLOG("[diag] botw_gb c%d p0=(%u,%u,%u,%u) p1=(%u,%u,%u,%u) p2=(%u,%u,%u,%u) p3=(%u,%u,%u,%u)", ci,
                      q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15]);
             }
+            vk.vkUnmapMemory(V.dev, bmem); vk.vkDestroyBuffer(V.dev, bbuf, NULL); vk.vkFreeMemory(V.dev, bmem, NULL);
+            bptr = NULL; bbuf = VK_NULL_HANDLE; bmem = VK_NULL_HANDLE;
         }
     }
-    if (getenv("PN_PVRC_BOTW_PEEK") && R.full_w >= 1024 && R.full_h >= 576 && R.nci == 1 && R.cf[0] == 122 && R.df == 124) {
-        static uint8_t *blptr; static uint64_t blframe; static int bldone;
-        if (!blptr && vka_frame() >= 400) {
+    if (VKA_ENV("PN_PVRC_BOTW_PEEK", 0) && R.full_w >= 1024 && R.full_h >= 576 && R.nci == 1 && R.cf[0] == 122 && R.df == 124) {
+        static uint8_t *blptr; static uint64_t blframe; static int bldone; static VkBuffer blbuf; static VkDeviceMemory blmem;
+        if (!blptr && !bldone && vka_frame() >= 400) {
             VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE;
             VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = 64, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT};
             if (vk.vkCreateBuffer(V.dev, &bci, NULL, &buf) == VK_SUCCESS) {
                 VkMemoryRequirements mr; vk.vkGetBufferMemoryRequirements(V.dev, buf, &mr);
                 VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = vka_mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0)};
                 if (vk.vkAllocateMemory(V.dev, &mai, NULL, &mem) == VK_SUCCESS && vk.vkBindBufferMemory(V.dev, buf, mem, 0) == VK_SUCCESS && vk.vkMapMemory(V.dev, mem, 0, 64, 0, (void **)&blptr) == VK_SUCCESS) {
-                    blframe = vka_frame();
+                    blbuf = buf; blmem = mem; blframe = vka_frame();
                     VkBufferImageCopy rg[4] = {
                         {0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {640, 360, 0}, {1, 1, 1}},
                         {4, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {512, 370, 0}, {1, 1, 1}},
                         {8, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {300, 460, 0}, {1, 1, 1}},
                         {12, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {200, 200, 0}, {1, 1, 1}},
                     };
-                    vk.vkCmdCopyImageToBuffer(g_cb, R.cim[0]->img, VK_IMAGE_LAYOUT_GENERAL, buf, 4, rg);
-                }
+                    if (R.cim[0] && R.cim[0]->f.bpb <= 4) vk.vkCmdCopyImageToBuffer(g_cb, R.cim[0]->img, VK_IMAGE_LAYOUT_GENERAL, buf, 4, rg);
+                } else { if (buf) vk.vkDestroyBuffer(V.dev, buf, NULL); if (mem) vk.vkFreeMemory(V.dev, mem, NULL); }
             }
         } else if (blptr && !bldone && vka_frame() >= blframe + 10) {
             bldone = 1;
             uint32_t *u = (uint32_t *)blptr;
             VLOG("[diag] botw_light raw p0=%#x p1=%#x p2=%#x p3=%#x", u[0], u[1], u[2], u[3]);
+            vk.vkUnmapMemory(V.dev, blmem); vk.vkDestroyBuffer(V.dev, blbuf, NULL); vk.vkFreeMemory(V.dev, blmem, NULL);
+            blptr = NULL; blbuf = VK_NULL_HANDLE; blmem = VK_NULL_HANDLE;
         }
     }
     bcrt_flush();        // block-compressed targets drawn through shadows: their blocks back (bcrt_attach)
@@ -882,7 +891,7 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
             int any_load = (dp && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) || (sp && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD);
             for (int i = 0; !any_load && i < n; i++) if (ca[i].imageView && ca[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) any_load = 1;
             if (!any_load) { /* already cleared */ }
-            else if (R.rsc || !full_prim || !fs) { if (tbdr_log) g_tbdr.r_prim++; }
+            else if (R.rsc || R.layers > 1 || !full_prim || !fs || d->poly.mode != NVN_POLYGON_MODE_FILL || d->poly.cull != NVN_FACE_NONE || d->ms.a2c) { if (tbdr_log) g_tbdr.r_prim++; }
             else if (!fs->no_kill) { if (tbdr_log) { if (fs->e->flags & DMSH_VK_F_ALPHA_TEST) g_tbdr.r_ez_at++; else g_tbdr.r_ez++; } }
             else if ((fs->e->flags & DMSH_VK_F_ALPHA_TEST) && d->color.alpha_func != NVN_ALPHA_FUNC_ALWAYS) { if (tbdr_log) g_tbdr.r_at++; }
             else if (!d->has_vp) { if (tbdr_log) g_tbdr.r_vpsc++; }
@@ -899,19 +908,23 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
                     vx1 < (float)(R.area.offset.x + R.area.extent.width) || vy1 < (float)(R.area.offset.y + R.area.extent.height)) {
                     if (tbdr_log) g_tbdr.r_vpsc++;
                 } else {
-                    for (int i = 0; i < n; i++) {
-                        if (!ca[i].imageView || ca[i].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD || !(fs->e->fout_mask >> i & 1)) continue;
-                        if ((d->color.blend_en >> i & 1) || d->color.logic_op != NVN_LOGIC_OP_COPY) { if (tbdr_log) g_tbdr.r_blend++; continue; }
-                        if (((d->chmask.mask >> (4 * i)) & 0xf) != 0xf) { if (tbdr_log) g_tbdr.r_mask++; continue; }
-                        load_dc |= 1u << i; ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-                    }
+                    int depth_pass_all = !d->ds.dt || d->ds.df == NVN_DEPTH_FUNC_ALWAYS;
+                    int stencil_pass_all = !d->ds.st;
+                    if (depth_pass_all && stencil_pass_all) {
+                        for (int i = 0; i < n; i++) {
+                            if (!ca[i].imageView || ca[i].loadOp != VK_ATTACHMENT_LOAD_OP_LOAD || !(fs->e->fout_mask >> i & 1)) continue;
+                            if ((d->color.blend_en >> i & 1) || d->color.logic_op != NVN_LOGIC_OP_COPY) { if (tbdr_log) g_tbdr.r_blend++; continue; }
+                            if ((((d->chmask.mask >> (4 * i)) & fs->fcomp[i]) & 0xf) != 0xf) { if (tbdr_log) g_tbdr.r_mask++; continue; }
+                            load_dc |= 1u << i; ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                        }
+                    } else if (tbdr_log) g_tbdr.r_df++;
                     if (dp && da.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
-                        if (d->ds.dt && d->ds.dw && d->ds.df == NVN_DEPTH_FUNC_ALWAYS) { load_dc |= 1u << 8; da.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; }
+                        if (d->ds.dt && d->ds.dw && d->ds.df == NVN_DEPTH_FUNC_ALWAYS && stencil_pass_all) { load_dc |= 1u << 8; da.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; }
                         else if (tbdr_log) g_tbdr.r_df++;
                     }
-                    if (sp && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && d->ds.st && d->ds.sf_f == NVN_STENCIL_FUNC_ALWAYS &&
-                        d->ds.zpass_f == NVN_STENCIL_OP_REPLACE && (d->st_wmask[0] & 0xff) == 0xff &&
-                        (d->poly.cull != NVN_FACE_NONE || (d->ds.sf_b == NVN_STENCIL_FUNC_ALWAYS && d->ds.zpass_b == NVN_STENCIL_OP_REPLACE && (d->st_wmask[1] & 0xff) == 0xff))) {
+                    if (sp && sa.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && depth_pass_all && d->ds.st &&
+                        d->ds.sf_f == NVN_STENCIL_FUNC_ALWAYS && d->ds.zpass_f == NVN_STENCIL_OP_REPLACE && (d->st_wmask[0] & 0xff) == 0xff &&
+                        d->ds.sf_b == NVN_STENCIL_FUNC_ALWAYS && d->ds.zpass_b == NVN_STENCIL_OP_REPLACE && (d->st_wmask[1] & 0xff) == 0xff) {
                         load_dc |= 1u << 9; sa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
                     }
                 }
@@ -926,8 +939,9 @@ static int rp_begin(const p_set_rt *rt, int has_rt, const p_scissor *sc, int has
             if (dp && s_im[8]) cand |= 1u << 8;
             if (sp && s_im[8]) cand |= 1u << 9;
             if (cand) {
-                uint32_t sdc = vka_exec_store_dc(s_im, cand);
-                if (s_im[8] && s_im[8]->store_warm >= 2 && !s_im[8]->ever_read) {
+                int chunk_split = 0;
+                uint32_t sdc = vka_exec_store_dc(s_im, cand, &chunk_split);
+                if (!chunk_split && s_im[8] && s_im[8]->store_warm >= 2 && !s_im[8]->ever_read) {
                     if (dp && !(s_im[8]->ever_loaded & 1)) sdc |= 1u << 8;
                     if (sp && !(s_im[8]->ever_loaded & 2)) sdc |= 1u << 9;
                 }
@@ -1131,14 +1145,14 @@ static VkFormat vin_format(int f, int want, int *changed, int *retype) {
         if (want == DMSH_VK_TYPE_FLOAT) return VROW[n - 1][col];
     } else {
         VkFormat p = f == 0x3D ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : f == 0x69 ? VK_FORMAT_A2B10G10R10_SNORM_PACK32 : f == 0x3F ? VK_FORMAT_B10G11R11_UFLOAT_PACK32 : f == 0x9A ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_UNDEFINED;
-        if (p && getenv("PN_PVRC_LOG_DIAG") && atoi(getenv("PN_PVRC_LOG_DIAG")) != 0) {
+        if (p && VKA_ENV("PN_PVRC_LOG_DIAG", 0)) {
             static _Atomic uint32_t seen_p; uint32_t bit = f == 0x3D ? 1u : f == 0x69 ? 2u : f == 0x3F ? 4u : 8u;
             if (!(atomic_fetch_or(&seen_p, bit) & bit)) {
                 VkFormatProperties fp; vk.vkGetPhysicalDeviceFormatProperties(V.pd, p, &fp);
                 VLOG("[diag] packed vertex attr: nvn_fmt=%#x vk=%d want=%d vbuf_feat=%d", f, (int)p, want, !!(fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT));
             }
         }
-        if (f == 0x69 && getenv("PN_PVRC_ZERO_69") && atoi(getenv("PN_PVRC_ZERO_69")) != 0) return VK_FORMAT_UNDEFINED;
+        if (f == 0x69 && VKA_ENV("PN_PVRC_ZERO_69", 0)) return VK_FORMAT_UNDEFINED;
         if (p && want != DMSH_VK_TYPE_FLOAT) { *changed = 1; return want == DMSH_VK_TYPE_UINT ? VK_FORMAT_R32_UINT : VK_FORMAT_R32_SINT; }
         return p;
     }
@@ -3388,7 +3402,11 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
         int on = R.on; vka_rp_end(); (void)on;
         vka_nan_inputs(g_cb, ims, bs, ts, m, tstats);
     }
-    int full_prim = !mesh && !sh[2] && !sh[3] && !sh[4] &&
+    int prim_raw = dw ? dw->prim : di ? di->prim : -1;
+    int prim_fill = prim_raw == NVN_DRAW_PRIMITIVE_TRIANGLES || prim_raw == NVN_DRAW_PRIMITIVE_TRIANGLE_STRIP ||
+                    prim_raw == NVN_DRAW_PRIMITIVE_TRIANGLE_FAN || prim_raw == NVN_DRAW_PRIMITIVE_QUADS ||
+                    prim_raw == NVN_DRAW_PRIMITIVE_QUAD_STRIP;
+    int full_prim = !mesh && !sh[2] && !sh[3] && !sh[4] && prim_fill &&
                     ((dw && !dw->mdi_cnt && !dw->ind && dw->count >= 3 && dw->count <= 6) ||
                      (di && !di->mdi_cnt && !di->ind && di->count >= 3 && di->count <= 6));
     if (!rp_begin(rt, has_rt, sc, has_sc, d, same_targets, sh[1], full_prim)) { g_skipped++; return; }   // PEANUTS(upstream-candidate): reuse the target comparison
@@ -3460,23 +3478,22 @@ static void draw_body(vka_dstate *d, const p_set_rt *rt, int has_rt, const p_sci
             if (VKA_ENV("DM_VK_BLEND_COPY", 1) && k.att[i].src == VK_BLEND_FACTOR_ONE && k.att[i].dst == VK_BLEND_FACTOR_ZERO && k.att[i].op == VK_BLEND_OP_ADD &&
                 k.att[i].srca == VK_BLEND_FACTOR_ONE && k.att[i].dsta == VK_BLEND_FACTOR_ZERO && k.att[i].opa == VK_BLEND_OP_ADD) k.att[i] = (typeof(k.att[i])){.mask = (uint8_t)(m & fs->fcomp[i])};   // as an unblended target's state, so the pipelines are shared
         }
-        if (fs && getenv("PN_PVRC_ZERO_ATT") && (fs->key == 0xb7a1b218f3566864ULL || fs->key == 0x6ecb594e764100a2ULL || fs->key == 0x25e8e57a8bfdfbeeULL || fs->key == 0xacb7e105025372ebULL || fs->key == 0xf57fa70a7190df7bULL)) {
-            int za = atoi(getenv("PN_PVRC_ZERO_ATT"));
-            if ((int)i == za) {
-                static _Atomic int zlog;
-                if (atomic_fetch_add(&zlog, 1) < 8) VLOG("[diag] zero_att: fs=%016llx att=%u fmt=%u ncolor=%u old_mask=%#x", (unsigned long long)fs->key, i, R.cf[i], R.ncolor, k.att[i].mask);
-                k.att[i].mask = 0;
-            }
+        int diag_za = VKA_ENV("PN_PVRC_ZERO_ATT", -1);
+        if (diag_za >= 0 && fs && (int)i == diag_za && (fs->key == 0xb7a1b218f3566864ULL || fs->key == 0x6ecb594e764100a2ULL || fs->key == 0x25e8e57a8bfdfbeeULL || fs->key == 0xacb7e105025372ebULL || fs->key == 0xf57fa70a7190df7bULL)) {
+            static _Atomic int zlog;
+            if (atomic_fetch_add(&zlog, 1) < 8) VLOG("[diag] zero_att: fs=%016llx att=%u fmt=%u ncolor=%u old_mask=%#x", (unsigned long long)fs->key, i, R.cf[i], R.ncolor, k.att[i].mask);
+            k.att[i].mask = 0;
         }
-        if (i == 2 && fs && getenv("PN_PVRC_C2_MASK") && (fs->key == 0xb7a1b218f3566864ULL || fs->key == 0x6ecb594e764100a2ULL || fs->key == 0x25e8e57a8bfdfbeeULL || fs->key == 0xacb7e105025372ebULL || fs->key == 0xf57fa70a7190df7bULL)) {
-            k.att[2].mask = (uint8_t)strtoul(getenv("PN_PVRC_C2_MASK"), NULL, 0);
+        int diag_c2 = VKA_ENV("PN_PVRC_C2_MASK", -1);
+        if (diag_c2 >= 0 && i == 2 && fs && (fs->key == 0xb7a1b218f3566864ULL || fs->key == 0x6ecb594e764100a2ULL || fs->key == 0x25e8e57a8bfdfbeeULL || fs->key == 0xacb7e105025372ebULL || fs->key == 0xf57fa70a7190df7bULL)) {
+            k.att[2].mask = (uint8_t)diag_c2;
         }
     }
     if (src1_used) VRED_ONCE("a SRC1 blend factor with no dual-source module (MOD_DUAL; the profile's dual_want.tsv) or no dualSrcBlend: the second source reads as zero");
 
     PT(3);
     if (!mesh) vin_build_kept(d, sh[0], &k);
-    if (!mesh && fs && getenv("PN_PVRC_LOG_VA") && (fs->key == 0xb7a1b218f3566864ULL || fs->key == 0x25e8e57a8bfdfbeeULL)) {
+    if (!mesh && fs && VKA_ENV("PN_PVRC_LOG_VA", 0) && (fs->key == 0xb7a1b218f3566864ULL || fs->key == 0x25e8e57a8bfdfbeeULL)) {
         static _Atomic int nva_log;
         if (atomic_fetch_add(&nva_log, 1) < 12) {
             char buf[256]; size_t o = 0; buf[0] = 0;

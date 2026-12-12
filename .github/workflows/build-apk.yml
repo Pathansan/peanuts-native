@@ -2,7 +2,7 @@ name: Build Peanuts Native APK
 
 on:
   push:
-    branches: [main, dev]
+    branches: [dev]
   workflow_dispatch:
 
 permissions:
@@ -104,17 +104,16 @@ jobs:
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
         run: |
           if [ -n "$KEYSTORE_B64" ]; then
             echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/dev-signing.jks"
             echo "NX_SIGN_STORE=$RUNNER_TEMP/dev-signing.jks" >> "$GITHUB_ENV"
             echo "NX_SIGN_ALIAS=${KEY_ALIAS:-peanuts}" >> "$GITHUB_ENV"
-            echo "NX_SIGN_PASS=${KEY_PASS}" >> "$GITHUB_ENV"
           fi
 
       - name: Build APK
         env:
+          NX_SIGN_PASS: ${{ secrets.ANDROID_KEY_PASS }}
           CMAKE_C_COMPILER_LAUNCHER: ccache
           CMAKE_CXX_COMPILER_LAUNCHER: ccache
           CCACHE_DIR: ~/.ccache
